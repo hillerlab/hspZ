@@ -289,6 +289,8 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
     let t = Instant::now();
     let ctx = CudaContext::new(0)?;
     phases.add("CUDA context init", t.elapsed());
+    // One load for the run, not one per batch.
+    let kernels = crate::gpu::Kernels::load(&ctx, &mut phases)?;
     let mut contract = ExecutionContract::resolve(&ctx, args.max_hits, args.hsp_blocks);
     let budget = plan::worker_device_budget(
         crate::gpu::min_free_bytes(1)?,
@@ -392,7 +394,7 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
             hsp_blocks: contract.hsp_blocks,
             fold: None,
         };
-        let mut engine = Engine::new(&ctx, cfg, &mut phases)?;
+        let mut engine = Engine::new(&ctx, &kernels, cfg, &mut phases)?;
         engine.persistent_seed_buffers = !args.no_persistent_seed_buffers;
         engine.async_stages = !args.no_async_stages;
         // One slot, blocking uploads, so a re-issue never races an

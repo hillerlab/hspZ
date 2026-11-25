@@ -88,7 +88,13 @@ pub(crate) fn benchmark(args: &BenchArgs, pre_main_ms: f64) -> Fallible<()> {
         contract.hit_capacity =
             gpu::clamp_hit_capacity(contract.max_hits, candidate, contract.hsp_blocks)?;
     }
-    let mut engine = Engine::new(&ctx, p.engine_config(run_args, &contract), &mut cold)?;
+    let kernels = gpu::Kernels::load(&ctx, &mut cold)?;
+    let mut engine = Engine::new(
+        &ctx,
+        &kernels,
+        p.engine_config(run_args, &contract),
+        &mut cold,
+    )?;
     // Single-worker driver, so this is the env override or false — but it must go
     // through the same function the executor uses, or the two disagree silently.
     engine.device_seeds = device_seeds_for(1);

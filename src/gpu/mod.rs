@@ -2054,17 +2054,41 @@ pub mod fold_totals {
     pub static CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 }
 
+/// The compiled kernels on one device context, shared by every engine built
+/// on it.
+///
+/// Loading them is the driver's JIT of the embedded PTX: 5 to 12 ms when its
+/// compute cache holds the module, about a second when it cannot be cached (a
+/// container without a writable home, as under `apptainer exec --no-home`).
+/// Before 0.1.3 every engine loaded them again, so a run paid that once
+/// per reference visit; a worker now loads them once and each engine takes a
+/// handle (the module is reference-counted and holds no per-engine state: its
+/// only statics are the kernels' shared-memory arrays).
+#[derive(Clone)]
+pub struct Kernels(kernels::device::LoadedModule);
+
+impl Kernels {
+    /// Loads the kernels on `ctx`, under the `module load / JIT` phase.
+    pub fn load(
+        ctx: &Arc<CudaContext>,
+        phases: &mut Phases,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let t = Instant::now();
+        let module = kernels::device::load(ctx)?;
+        phases.add("module load / JIT", t.elapsed());
+        Ok(Self(module))
+    }
+}
+
 impl Engine {
     pub fn new(
         ctx: &Arc<CudaContext>,
+        kernels: &Kernels,
         cfg: EngineConfig<'_>,
         phases: &mut Phases,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let stream = ctx.default_stream();
-
-        let t = Instant::now();
-        let module = kernels::device::load(ctx)?;
-        phases.add("module load / JIT", t.elapsed());
+        let module = kernels.0.clone();
 
         let max_hits = if cfg.max_hits > 0 {
             cfg.max_hits

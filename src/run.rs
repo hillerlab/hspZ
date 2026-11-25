@@ -2359,6 +2359,9 @@ fn run_bins(
     let t = Instant::now();
     let ctx = CudaContext::new(device)?;
     rep.phases.add("CUDA context init", t.elapsed());
+    // The kernels once for this worker's context, not once per
+    // reference visit (about a second each where the driver cannot cache them).
+    let kernels = crate::gpu::Kernels::load(&ctx, &mut rep.phases)?;
 
     // A reference bin's pack + seed table is host work the GPU cannot hide: it
     // all happens before that bin's first kernel (3.0 s of a 196 s L4 multi5 run
@@ -2420,7 +2423,7 @@ fn run_bins(
             hsp_blocks: contract.hsp_blocks,
             fold: fold_request(args, shape, transitions),
         };
-        let mut engine = Engine::new(&ctx, cfg, &mut rep.phases)?;
+        let mut engine = Engine::new(&ctx, &kernels, cfg, &mut rep.phases)?;
         rep.lifecycle.engine_creations += 1;
         engine.dump_raw = args.dump_raw.is_some();
         engine.device_seeds = device_seeds;
@@ -2732,6 +2735,8 @@ fn run_bins(
 // run
 
 pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallible<Stats> {
+    // A 2bit input is decoded on the run's threads.
+    crate::sequence::set_reader_threads(resolve_threads(args.threads));
     if args.paired {
         return crate::paired::run(args, pre_main_ms, started);
     }
