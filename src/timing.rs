@@ -307,9 +307,18 @@ pub fn peak_rss_kib() -> u64 {
 /// this process, falling back to `/proc/meminfo` `MemAvailable`.
 ///
 /// cgroup v2 exposes `memory.max` (hard OOM-kill limit) and `memory.high` (soft
-/// throttle); "available" is the tighter of the two minus `memory.current`, with
-/// "max" meaning unlimited. `None` means no readable limit was found and the
-/// caller should skip the host preflight rather than guess.
+/// throttle); "available" is the tighter of the two minus what the cgroup has
+/// charged and cannot give back, with "max" meaning unlimited. `None` means no
+/// readable limit was found and the caller should skip the host preflight rather
+/// than guess.
+///
+/// The charge is `memory.current` without the file cache the kernel can
+/// reclaim (`memory.stat`: the active and inactive file lists, which leaves
+/// shared memory and tmpfs charged). Before 0.1.3 the cache counted: a
+/// container that had just read or downloaded its inputs showed them as used
+/// memory, and a run was refused or lost its prefetch on a host with room. And
+/// a cgroup's answer is never more than the machine's `MemAvailable`: a limit
+/// above what the host has free is not memory.
 ///
 /// The limit must be looked up on the process's **own** cgroup and its ancestors,
 /// not on the mount root: under Slurm the job lives in a nested cgroup, the root's
@@ -334,6 +343,7 @@ pub fn available_host_bytes() -> Option<u64> {
                 rel.trim(),
                 &["memory.max", "memory.high"],
                 "memory.current",
+                &["inactive_file", "active_file"],
             )
         });
     // v1: a per-controller line, `N:memory:<path>`, under its own mount. node50 is
@@ -352,12 +362,20 @@ pub fn available_host_bytes() -> Option<u64> {
             &rel,
             &["memory.limit_in_bytes"],
             "memory.usage_in_bytes",
+            // v1's own lists count this cgroup alone; `total_` includes its
+            // children, as `usage_in_bytes` does.
+            &["total_inactive_file", "total_active_file"],
         )
     };
-    v2.or_else(v1).or_else(mem_available)
+    match (v2.or_else(v1), mem_available()) {
+        (Some(cgroup), Some(host)) => Some(cgroup.min(host)),
+        (cgroup, host) => cgroup.or(host),
+    }
 }
 
-/// The tightest `limit - current` over a cgroup and its ancestors.
+/// The tightest `limit - (current - reclaimable file cache)` over a cgroup and
+/// its ancestors; the cache is the sum of `cache_keys` in each level's
+/// `memory.stat` (none readable: nothing is taken off).
 ///
 /// Split out from [`available_host_bytes`] so the parsing and the walk can be
 /// tested against a synthetic tree rather than a live node (amendment C), and
@@ -367,6 +385,7 @@ fn cgroup_available(
     rel: &str,
     limit_files: &[&str],
     current_file: &str,
+    cache_keys: &[&str],
 ) -> Option<u64> {
     // v1 spells "unlimited" as a huge number rather than "max"; anything within a
     // few pages of i64::MAX is that sentinel, not a real limit.
@@ -378,13 +397,24 @@ fn cgroup_available(
             v => v.parse::<u64>().ok().filter(|&n| n < UNLIMITED),
         }
     };
+    let cache = |dir: &std::path::Path| -> u64 {
+        let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+        stat.lines()
+            .filter_map(|l| {
+                let (key, value) = l.split_once(' ')?;
+                cache_keys
+                    .contains(&key)
+                    .then(|| value.trim().parse::<u64>().ok())?
+            })
+            .sum()
+    };
     let mut dir = mount.join(rel.trim_start_matches('/'));
     let mut best: Option<u64> = None;
     loop {
         if let Some(current) = read(&dir, current_file)
             && let Some(limit) = limit_files.iter().filter_map(|f| read(&dir, f)).min()
         {
-            let free = limit.saturating_sub(current);
+            let free = limit.saturating_sub(current.saturating_sub(cache(&dir)));
             best = Some(best.map_or(free, |b: u64| b.min(free)));
         }
         if dir == mount {
@@ -435,9 +465,34 @@ mod tests {
         w(&step, "memory.max", "max");
         w(&step, "memory.current", "536870912");
         let v2 = |rel: &str| {
-            cgroup_available(&root, rel, &["memory.max", "memory.high"], "memory.current")
+            cgroup_available(
+                &root,
+                rel,
+                &["memory.max", "memory.high"],
+                "memory.current",
+                &["inactive_file", "active_file"],
+            )
         };
         assert_eq!(v2("/job_1/step_batch"), Some(7516192768));
+
+        // File cache the kernel can reclaim is not a charge. Of the
+        // job's 1 GiB, 768 MiB are its inputs in the page cache (shared memory
+        // and anonymous pages stay charged): 8 GiB - 256 MiB are free.
+        w(
+            &job,
+            "memory.stat",
+            "anon 134217728\nfile 939524096\nshmem 134217728\ninactive_file 536870912\nactive_file 268435456\n",
+        );
+        assert_eq!(v2("/job_1/step_batch"), Some(8589934592 - 268435456));
+        // A cache figure above the charge (the two files are not read at one
+        // instant) frees the whole limit and no more.
+        w(
+            &job,
+            "memory.stat",
+            "inactive_file 4294967296\nactive_file 0\n",
+        );
+        assert_eq!(v2("/job_1/step_batch"), Some(8589934592));
+        std::fs::remove_file(job.join("memory.stat")).unwrap();
 
         // `memory.high` below `memory.max` governs, and the deepest cgroup wins
         // when it is the tightest.
@@ -453,15 +508,24 @@ mod tests {
         w(&job, "memory.usage_in_bytes", "1073741824");
         w(&step, "memory.limit_in_bytes", "9223372036854771712");
         w(&step, "memory.usage_in_bytes", "536870912");
-        assert_eq!(
+        let v1 = || {
             cgroup_available(
                 &root,
                 "/job_1/step_batch",
                 &["memory.limit_in_bytes"],
-                "memory.usage_in_bytes"
-            ),
-            Some(7516192768)
+                "memory.usage_in_bytes",
+                &["total_inactive_file", "total_active_file"],
+            )
+        };
+        assert_eq!(v1(), Some(7516192768));
+        // v1 counts by `total_` lines; the cgroup's own lists are not read.
+        w(
+            &job,
+            "memory.stat",
+            "cache 900000000\ninactive_file 1\nactive_file 1\ntotal_inactive_file 536870912\ntotal_active_file 0\n",
         );
+        assert_eq!(v1(), Some(7516192768 + 536870912));
+        std::fs::remove_file(job.join("memory.stat")).unwrap();
 
         // No limit anywhere: fall through so the caller can use MemAvailable.
         std::fs::write(job.join("memory.max"), "max").unwrap();
