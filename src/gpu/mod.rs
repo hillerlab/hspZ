@@ -5883,6 +5883,28 @@ impl Engine {
         (self.n_buckets + 1).next_power_of_two().trailing_zeros()
     }
 
+    /// Whether a folded batch of this reference can be written in bucket order
+    /// where a plain one cannot: more than eight buckets (a reference bin of
+    /// more than eight windows), everything else as [`build_bucket_tables`]
+    /// asks. The words of four bits per bucket stop at eight; the folded table
+    /// has a row of edges for every k-mer ([`kernels::device::fold_fill`]) and
+    /// its two kernels read nothing else, for as many buckets as the ballot
+    /// allows. A batch of such a reference that is sent again with its plain
+    /// seeds takes the count and the scatter, as all of its batches did.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    fn fold_alone_orders_buckets(&self) -> bool {
+        self.n_buckets > 8
+            && self.hits_bucketed != HitsBucketed::Off
+            && self.bucket_planes
+            && self.paired.is_none()
+            && self.find_hits_groups == FindHitsGroups::On
+            && self.index_table.len() <= 1 << 24
+    }
+
     /// Round 122: builds the folded tables beside the plain ones
     /// ([`FoldRequest`]) and makes them the engine's: every k-mer's folded
     /// length (`fold_counts`), the scan, one pass that copies each variant's
@@ -5925,7 +5947,7 @@ impl Engine {
             )
         } else if self.census.is_some() {
             Some("the census counts by plain seed".to_string())
-        } else if self.buf_bucket_nibbles.is_empty() {
+        } else if self.buf_bucket_nibbles.is_empty() && !self.fold_alone_orders_buckets() {
             Some("the bucket order is not written from the seeds".to_string())
         } else if total > u64::from(u32::MAX) {
             Some(format!("{total} folded positions do not fit 32 bits"))

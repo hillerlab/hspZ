@@ -311,6 +311,32 @@ for a in fold-released fold-released-device-seeds; do
 done
 grep -q 'transition fold' "$W/fold-off.1.err" && { echo "fold-off: the fold was built"; fail=$((fail+1)); }
 
+# The fold on a reference of more than eight buckets (16 and 31 on the fixture). Its plain tables have no words
+# of counts per bucket, so the bucket order is written from the folded table's rows alone, and a batch sent again
+# with its plain seeds takes the count and the scatter.
+for sh in 22 21; do
+  FW="HSPZ_REF_BUCKETS=1 HSPZ_REF_BUCKET_SHIFT=$sh"
+  ENVV="$FW HSPZ_FOLD=check" arm fold-wide-$sh-check on "$R" "$Q"
+  ENVV="$FW HSPZ_FOLD=1 HSPZ_HITS_BUCKETED=check" arm fold-wide-$sh-bucketed-check on "$R" "$Q"
+  ENVV="$FW HSPZ_FOLD=1 HSPZ_FOLD_COUNT=0" arm fold-wide-$sh-three-counts on "$R" "$Q"
+  MAXH=1700000 ENVV="$FW HSPZ_FOLD=1" arm fold-wide-$sh-cut-batches on "$R" "$Q" -C 60000
+  MAXH=4000000 ENVV="$FW HSPZ_FOLD=1 HSPZ_FOLD_CAPACITY=3000000" arm fold-wide-$sh-released on "$R" "$Q"
+  grep -q '^  transition fold: .* (checked against the host.s)' "$W/fold-wide-$sh-check.1.err" \
+    || { echo "fold-wide-$sh-check: the tables were not checked"; fail=$((fail+1)); }
+  for a in fold-wide-$sh-check fold-wide-$sh-bucketed-check fold-wide-$sh-three-counts; do
+    grep -q '^transition fold: 1 reference tables folded, [1-9][0-9]* batches on them, 0 sent again' "$W/$a.1.err" \
+      || { echo "$a: the batches were not on the folded tables"; fail=$((fail+1)); }
+  done
+  grep -q '^bucket order from the seeds check: .* every bucket the same anchors' "$W/fold-wide-$sh-bucketed-check.1.err" \
+    || { echo "fold-wide-$sh-bucketed-check: the check did not run"; fail=$((fail+1)); }
+  grep -q '^transition fold: 1 reference tables folded, [1-9][0-9]* batches on them, [1-9][0-9]* sent again .* 0 tables dropped' "$W/fold-wide-$sh-cut-batches.1.err" \
+    || { echo "fold-wide-$sh-cut-batches: not both folded batches and batches sent again"; fail=$((fail+1)); }
+  grep -q '^  ref_bucket_scatter' "$W/fold-wide-$sh-cut-batches.1.err" \
+    || { echo "fold-wide-$sh-cut-batches: the batches sent again did not take the scatter"; fail=$((fail+1)); }
+  grep -q '^  transition fold: dropped for this reference, a chunk needs its memory' "$W/fold-wide-$sh-released.1.err" \
+    || { echo "fold-wide-$sh-released: the fold was not dropped for a chunk"; fail=$((fail+1)); }
+done
+
 # Round 126: the switches of 0.1.2. The fused folded count against the three kernels it stands for; the batch
 # tail with the full grid and the done scan (the control's, so here the test side has it too and the arm is
 # sieve against plain gate under it); the query packed per unit.
