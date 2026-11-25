@@ -36,11 +36,15 @@
 
 All notable changes to `hspZ` are documented here, newest first.
 
-## [0.1.3] — 2026-11-20
+## [0.1.3] — 2026-11-25
 
-One exact speed-up for runs whose batches bring back many HSPs, which is what close genomes do; on by
-default. Every byte of the output is the same as with 0.1.2. A worker has one more thread, and up to two
-batches' raw HSPs can wait for it.
+Three exact speed-ups, on by default, and one correction. Every byte of the output is the same as with
+0.1.2. Each speed-up is for a kind of run: one whose batches bring back many HSPs, which is what close
+genomes do; one started where the driver cannot keep its compiled kernels (a container without a writable
+home), or one that reads 2bit; and one whose reference has a bin of more than eight windows (a chromosome,
+or packed scaffolds, over 536.9 Mbp). hg38 × mm39 from FASTA with the driver's cache on one A100 is none of
+the three and takes the 322 s it took. A worker has one more thread, and up to two batches' raw HSPs can
+wait for it.
 
 **A pass's HSPs are sorted and deduplicated on a thread of their own** (`HSPZ_SETTLE_THREAD`, on unless
 `0`). Since 0.1.1 a batch's sort and dedup ran under the next batch's score gate, which hides it where the
@@ -70,11 +74,83 @@ sorted on more than one thread. Peak RSS 22.3 → 22.5 GB.
 hg38 × mm39, where 0.02% of the anchors become HSPs, is unchanged, as it should be: 322.3, 322.0 s with the thread off and 322.0, 321.9 s with it, on the same
 card without `--time`, the frozen bytes in every run.
 
-Checked on the release's own tree and binary: 228 unit tests (two new: the threaded dedup against the
-serial one over mixed chunks, thread counts and thresholds, and the sort in both orders); clippy on five
-feature sets; the sieve identity suite with two new arms (83, the thread off on the fixture and on the
-satellite pair) and the paired suite, every arm byte-identical. Not measured: more than one card, any card
-other than an A100, any pair other than these two.
+**The kernels are loaded once per worker.** Every engine loaded the compiled kernels again, so a run paid
+for them once per reference visit and `run --paired` once per batch. Where the driver keeps its compiled
+code that is 3 to 12 ms. Where it cannot, in a container without a writable home (`apptainer exec
+--no-home`, unless `CUDA_CACHE_PATH` names a writable directory), it is about a second with the card idle:
+six of them in a run on a human-sized reference. A worker now loads them once after its context and each
+engine takes a handle. `--time` shows one `module load / JIT` call per worker.
+
+**2bit input is read by hspZ itself, on the run's threads.** The file is read whole by positional reads on
+up to 16 threads and decoded by a table of four bases per packed byte, in tasks of 4 Mbp; each task writes
+its part of the N blocks and then lower-cases its part of the masked blocks, so the records are byte for
+byte the ones 0.1.2 read (an N inside a masked run is `n`). The `twobit` crate it replaces read one packed
+byte at a time on one thread and searched its list of sequences by name for every sequence, so its time
+grew with the square of their number. Two things change beyond time: version 1 files (64-bit offsets, what
+`faToTwoBit -long` writes) are read instead of refused, and a file that holds one name twice gives each
+record its own bases (0.1.2 gave the first one's to both).
+
+One A100 80GB, 24 threads, 0.1.3's first commit against this one, interleaved without `--time`, the same
+bytes in every run of a pair. "No cache" is a run with `CUDA_CACHE_DISABLE=1`, which costs what a
+container without a writable home costs:
+
+| one card | before | now | |
+| --- | ---: | ---: | --- |
+| zebrafish × medaka, 2bit, no cache | 40.2, 40.5 s | **38.1, 38.1 s** | −5.5% |
+| hg38 × mm39, 2bit, no cache | 326.0, 326.3 s | **320.6, 319.5 s** | −1.9% |
+| two turtles, one in 76,388 scaffolds, 2bit, no cache | 229.2, 231.1 s | **212.4, 212.0 s** | −7.8% |
+| hg38 × mm39, FASTA, no cache | 326.9, 326.6 s | **323.0, 322.8 s** | −1.2% |
+| hg38 × mm39, FASTA, with the cache | 322.4, 322.3 s | 322.1, 323.3 s | unchanged |
+
+hg38's 2bit is read in 0.25 s instead of 2.6 s (5.7 s inside the release container), the turtle's in
+0.37 s instead of about 16 s. A reference visit follows the one before it after 0.6 s instead of 1.3 s:
+not a second less, because the next engine's tables take a quarter of a second longer to upload when
+nothing goes before them. With this reader 2bit is the faster input: from 2bit without a cache the pair
+takes 320 s, from FASTA with one 322 s.
+
+**The transition fold for reference bins of more than eight windows.** The bucket order written from the
+seeds keeps a word per k-mer with its hits per window in four bits, which holds eight windows, and the fold
+(0.1.1) asked for those words. A reference bin over 536.9 Mbp, nine or more of the 64 MiB windows, had
+neither: its visits ran with plain seeds, a count and a scatter of their anchors, at 1.4 times their
+neighbours' GPU time per hit. The folded table carries a row of window edges for every k-mer and its two kernels read
+nothing else, for up to 32 windows, so the fold is now built for such a bin too. A
+batch of it that comes back over `--max-hits` is sent again with its plain seeds and takes the count and
+the scatter, as all of its batches did. No kernel changed. The rows take 1,024 MiB for 9 to 15 windows,
+which is what eight take, and 2,048 MiB for 16 to 31, inside the fold's own memory rule.
+
+Alligator × saltwater crocodile, half genomes (the third reference bin is 558.8 Mbp), one A100 80GB, 24
+threads, interleaved without `--time`, the same bytes in every run:
+
+| one card | before | now | |
+| --- | ---: | ---: | --- |
+| two sessions | 82.4, 82.5, 82.4, 82.8 s | **72.0, 71.9, 71.6, 71.8 s** | −13.0% |
+| that bin's visit, GPU time | 37.0 s | 26.2 s | |
+
+A bin of at most eight windows takes the path it took: the human and mouse references have none larger.
+
+**Free host memory under a memory cgroup no longer counts the file cache as used** (a correction; no
+output changes). The check that decides whether a run starts, prefetches the next reference bin and keeps
+its packed query bins took the cgroup's limit less `memory.current`, and `memory.current` counts the page
+cache: a container that had just read or downloaded its inputs showed them as used memory and could be
+refused, or run without its prefetch, on a host with room. The charge is now `memory.current` less the
+file lists of `memory.stat` (shared memory and tmpfs stay charged), at every level of the hierarchy, in
+both cgroup versions, and the answer is never above the machine's `MemAvailable`. Under a 6 GiB limit with
+a 2.5 GB file written and read inside it, a run's host budget is 5,426 MiB instead of 3,278 MiB.
+`HSPZ_HOST_MEMORY_BYTES` still overrides the check.
+
+Checked on the release's own tree and binary: 231 unit tests (five new since 0.1.2: the threaded dedup
+against the serial one, the sort in both orders, the 2bit reader against the format's definition in both
+byte orders and versions, a damaged 2bit file, the reader against the `twobit` crate; one more takes a
+real assembly from the environment); clippy on five feature sets; the sieve identity suite on an A100 (93
+arms, twelve new: the thread off on the fixture and on the satellite pair, and the fixture at 16 and 31
+windows with the folded tables against the host's, every window's anchors against the scatter's, the
+three counts, batches cut and sent again, and the fold released), every arm byte-identical; `run --paired`
+cut into 1, 13 and 44 batches, the bytes of the build before these changes.
+The release's own binary, built on the A100 node, gives the bytes of every earlier build on the fixture,
+on the first work unit of hg38 × mm39, on zebrafish × medaka from 2bit without a cache (one kernel load;
+39.7 s with `--time`) and on the alligator pair (70.4 s).
+Not measured: more than one card; any card other than an A100; the container itself (the cache switch
+stands in for it); a reference whose every bin is over eight windows.
 
 ## [0.1.2] — 2026-11-20
 
