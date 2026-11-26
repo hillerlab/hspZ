@@ -38,13 +38,13 @@ All notable changes to `hspZ` are documented here, newest first.
 
 ## [0.1.3] — 2026-11-25
 
-Three exact speed-ups, on by default, and one correction. Every byte of the output is the same as with
-0.1.2. Each speed-up is for a kind of run: one whose batches bring back many HSPs, which is what close
-genomes do; one started where the driver cannot keep its compiled kernels (a container without a writable
-home), or one that reads 2bit; and one whose reference has a bin of more than eight windows (a chromosome,
-or packed scaffolds, over 536.9 Mbp). hg38 × mm39 from FASTA with the driver's cache on one A100 is none of
-the three and takes the 322 s it took. A worker has one more thread, and up to two batches' raw HSPs can
-wait for it.
+Three exact speed-ups that are on by default, one that is asked for, and one correction. Every byte of the
+output is the same as with 0.1.2. Each speed-up is for a kind of run: one whose batches bring back many
+HSPs, which is what close genomes do (the settle thread, and `--diagonal-runs` for those who ask); one
+started where the driver cannot keep its compiled kernels (a container without a writable home), or one
+that reads 2bit; and one whose reference has a bin of more than eight windows (a chromosome, or packed
+scaffolds, over 536.9 Mbp). hg38 × mm39 from FASTA with the driver's cache on one A100 is none of them and
+takes the 322 s it took. A worker has one more thread, and up to two batches' raw HSPs can wait for it.
 
 **A pass's HSPs are sorted and deduplicated on a thread of their own** (`HSPZ_SETTLE_THREAD`, on unless
 `0`). Since 0.1.1 a batch's sort and dedup ran under the next batch's score gate, which hides it where the
@@ -73,6 +73,48 @@ sorted on more than one thread. Peak RSS 22.3 → 22.5 GB.
 
 hg38 × mm39, where 0.02% of the anchors become HSPs, is unchanged, as it should be: 322.3, 322.0 s with the thread off and 322.0, 321.9 s with it, on the same
 card without `--time`, the frozen bytes in every run.
+
+**`run --diagonal-runs`: a run of survivors on one diagonal is extended once** (new, off unless asked
+for). Between close genomes every seed of an aligned stretch passes the score gate and extends to the same
+HSP: hs1 against the chimpanzee makes 2.0 billion accepted records for the 13.0 million it keeps, each one
+extended on the card, copied to the host, sorted and dropped as a copy. A survivor whose neighbour one base
+back on its diagonal also survived in the same chunk, with a base between the two that scores above zero,
+gives that neighbour's record: from the neighbour the right extension rises through that base and goes on
+as this one's with every score and every maximum higher by the same amount, and this one's left extension
+starts with that base and goes on as the neighbour's, so both end at the same bases with the same total.
+With the option such a survivor is not extended. The survivor count enters every survivor in a table on the
+card by its two positions, the emission asks the table for each survivor's neighbour and proves the answer
+(the entry has to name a survivor of the chunk at exactly that pair of positions), and `find_hsps` skips the
+ones it marked. No launch is added. The first survivor of a run has no neighbour and is always extended,
+and the host's dedup dropped the others as copies of it, so the kept HSPs are the same sequence.
+
+It is an option because it is for close genomes only. Between distant ones there is nothing to take: hg38 ×
+mm39 with every chunk on this path was 0.5% slower, the two kernels doing more per launch for chunks that
+bring back a thousand survivors. With the option a chunk takes the path when the chunk before it brought
+back more than 4,096 survivors, which is what chunks over an aligned stretch do.
+
+hs1 × HLpanTro7, one A100 80GB, `--hspthresh 4500 -D`, 24 threads, with and without the option interleaved
+on the same card, 12,991,981 HSPs and the same bytes in every run:
+
+| one card | without | `--diagonal-runs` | |
+| --- | ---: | ---: | --- |
+| without `--time` | 454.2, 454.8 s | **445.0, 445.4 s** | −2.0% |
+| accepted records made | 1,999,075,513 | 537,600,513 | |
+
+The card is busy 6.9 s less (`find_hsps` 14.8 → 7.1 s, most of what is left being its 130,564 launches)
+and the copies of accepted records take 1.4 s instead of 3.2 s; the sort and dedup thread has 15.5 s of
+work instead of 54.1 s. Without the option a run is what it was: 454.6 s on that pair in the same
+session, and hg38 × mm39 320.7 s against 320.9 s before.
+
+What the option changes besides the time: `#raw HSPs`, and the raw column of the unit ledger, count the
+records made instead of every survivor's accepted extension, which follows how the hits fall into chunks;
+`#HSPs` and the output do not change. `HSPZ_DIAGONAL_RUNS` decides over the option: `auto` is the option,
+`1` takes the path for every chunk, `0` for none, and `check` takes it for every chunk, extends each chunk
+both ways, compares what the host would keep of the two and reports `diagonal runs check: … chunks whose
+kept HSPs differ` (a whole hs1 × chimpanzee run: 130,564 chunks, 2.03 billion survivors, 1.66 of 2.00
+billion accepted records not made, no chunk differs). The table takes 8 to 32 MiB of device memory per
+worker, and a worker that cannot get it extends every survivor and says so. `--dump-raw`, `--hit-stats` and
+`--paired` extend every survivor.
 
 **The kernels are loaded once per worker.** Every engine loaded the compiled kernels again, so a run paid
 for them once per reference visit and `run --paired` once per batch. Where the driver keeps its compiled
