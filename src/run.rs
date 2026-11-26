@@ -2428,6 +2428,7 @@ fn run_bins(
         engine.dump_raw = args.dump_raw.is_some();
         engine.device_seeds = device_seeds;
         engine.collect_hit_stats = args.hit_stats;
+        engine.ask_diagonal_runs(args.diagonal_runs);
         engine.persistent_seed_buffers = !args.no_persistent_seed_buffers;
         engine.async_stages = !args.no_async_stages;
 
@@ -5250,6 +5251,20 @@ pub(crate) fn report_counts(stats: &Stats) {
                 eprintln!(
                     "batch tail: {small} chunks had their HSPs filtered on the host, {scanned} took the \
                      done scan"
+                );
+            }
+        }
+        {
+            use crate::gpu::diagonal_totals as d;
+            let chunks = d::CHUNKS.load(Relaxed);
+            if chunks > 0 {
+                eprintln!(
+                    "diagonal runs check: {chunks} chunks, {} survivors, {} of {} accepted records not made, \
+                     {} chunks whose kept HSPs differ",
+                    d::SURVIVORS.load(Relaxed),
+                    d::NOT_MADE.load(Relaxed),
+                    d::ACCEPTED.load(Relaxed),
+                    d::DIFFERENT.load(Relaxed)
                 );
             }
         }

@@ -84,6 +84,8 @@ pub mod device {
     use super::{GATHER_ROW, GATHER_SLOTS, SIEVE_GATHER, SIEVE_OPEN, SIEVE_SCATTER};
     #[cfg(feature = "dense-anchors")]
     use crate::gpu::sieve;
+    #[cfg(all(feature = "ref-loc-buckets", feature = "gate-sieve"))]
+    use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU64};
     use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, thread, warp};
 
     /// Does nothing. Launched in a loop to price a launch under ZLUDA, where
@@ -582,6 +584,198 @@ pub mod device {
             // SAFETY: the block prefixes and per-word ranks cover exactly the
             // allocated survivor range, once each.
             unsafe { *survivor_ids.get_unchecked_mut(out as usize) = slot };
+            out += 1;
+            m &= m - 1;
+        }
+    }
+
+    /// Where an anchor lands in the table of a chunk's survivors
+    /// ([`count_bits_keyed`]). Neighbours on a diagonal differ by one in both
+    /// halves, so the two are mixed before the multiply.
+    #[cfg(all(feature = "ref-loc-buckets", feature = "gate-sieve"))]
+    #[inline(always)]
+    fn anchor_slot(anchor: u64, mask: u32) -> u32 {
+        (((anchor ^ (anchor >> 29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32) & mask
+    }
+
+    /// [`count_bits`] that also enters every survivor in a table by
+    /// its anchor, for [`emit_bits_runs`] to ask whether an anchor's neighbour
+    /// one base back on its diagonal survived too.
+    ///
+    /// An entry is `epoch << 32 | slot`, written with an atomic maximum: the
+    /// chunk's epoch is above every earlier one, so nothing is cleared between
+    /// chunks, and of two survivors that land on one entry the higher slot wins
+    /// whatever the order of the threads. The table is a hint and never a
+    /// proof: the reader checks the slot an entry names. A survivor whose entry
+    /// went to another is simply not found.
+    #[cfg(all(feature = "ref-loc-buckets", feature = "gate-sieve"))]
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    pub fn count_bits_keyed(
+        bits: &[u32],
+        mut block_sums: DisjointSlice<u32>,
+        n_words: u32,
+        anchor_ptr: *const u64,
+        table: *mut u64,
+        table_mask: u32,
+        epoch: u32,
+    ) {
+        const WARPS: usize = (SCAN_BLOCK / WARP_SIZE) as usize;
+        static mut WARP_COUNTS: SharedArray<u32, WARPS> = SharedArray::UNINIT;
+
+        let tid = thread::threadIdx_x();
+        let bid = thread::blockIdx_x();
+        let i = bid * SCAN_BLOCK + tid;
+        let lane = tid % WARP_SIZE;
+        let warp_id = (tid / WARP_SIZE) as usize;
+        let word = if i < n_words { bits[i as usize] } else { 0 };
+        let mut m = word;
+        while m != 0 {
+            let slot = i * WARP_SIZE + m.trailing_zeros();
+            // SAFETY: a set bit is a slot the gate wrote, so its anchor exists;
+            // the table holds `table_mask + 1` entries and is only ever written
+            // through this atomic.
+            unsafe {
+                let anchor = *anchor_ptr.add(slot as usize);
+                DeviceAtomicU64::from_ptr(table.add(anchor_slot(anchor, table_mask) as usize))
+                    .fetch_max(
+                        ((epoch as u64) << 32) | slot as u64,
+                        AtomicOrdering::Relaxed,
+                    );
+            }
+            m &= m - 1;
+        }
+        // Every thread stays active through the shuffles: the tail contributes 0.
+        let mut c = word.count_ones();
+        let mut off = WARP_SIZE / 2;
+        while off > 0 {
+            c += warp::shuffle_down_sync(FULL_MASK, c, off);
+            off >>= 1;
+        }
+        if lane == 0 {
+            unsafe { WARP_COUNTS[warp_id] = c };
+        }
+        thread::sync_threads();
+
+        if tid == 0 {
+            let mut total = 0u32;
+            for w in 0..WARPS {
+                total += unsafe { WARP_COUNTS[w] };
+            }
+            // SAFETY: one slot per launched block.
+            unsafe { *block_sums.get_unchecked_mut(bid as usize) = total };
+        }
+    }
+
+    /// [`emit_bits_plain`] that also says, for every survivor,
+    /// whether its HSP is its neighbour's (`repeat`, a byte per place in the
+    /// list; [`find_hsps`] does not extend those).
+    ///
+    /// The anchor one base back on a survivor's diagonal, if it survived the
+    /// gate in this chunk and the base between the two scores above zero,
+    /// extends to this survivor's very HSP: from it the right extension rises
+    /// through that base without a drop and goes on as this one's, with every
+    /// score and every maximum higher by the same amount, so it ends where this
+    /// one ends; this one's left extension starts with that base and goes on as
+    /// the other's, the same way. Same interval, same total, hence the same
+    /// entropy and the same verdict. The other survivor is extended, or is
+    /// itself such a repeat of the one before it; the first of a run always is,
+    /// having no survivor behind it. So this one's record would only be dropped
+    /// by the host as a copy.
+    ///
+    /// The neighbour is looked up in the table of [`count_bits_keyed`] and then
+    /// proved: the slot the entry names has to be below `n_hits`, set in
+    /// `bits`, and hold the anchor asked for.
+    #[cfg(all(feature = "ref-loc-buckets", feature = "gate-sieve"))]
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_bits_runs(
+        bits: &[u32],
+        offsets: &[u32],
+        mut survivor_ids: DisjointSlice<u32>,
+        n_words: u32,
+        n_hits: u32,
+        anchor_ptr: *const u64,
+        table: *const u64,
+        table_mask: u32,
+        epoch: u32,
+        ref_seq: &[u8],
+        query_seq: &[u8],
+        sub_mat: &[i32],
+        repeat: *mut u8,
+    ) {
+        const WARPS: usize = (SCAN_BLOCK / WARP_SIZE) as usize;
+        static mut WARP_COUNTS: SharedArray<u32, WARPS> = SharedArray::UNINIT;
+
+        let tid = thread::threadIdx_x();
+        let bid = thread::blockIdx_x();
+        let i = bid * SCAN_BLOCK + tid;
+        let lane = tid % WARP_SIZE;
+        let warp_id = (tid / WARP_SIZE) as usize;
+        let word = if i < n_words { bits[i as usize] } else { 0 };
+        let c = word.count_ones();
+
+        // Inclusive warp scan of the per-word counts: `s - c` is how many
+        // survivors the lower lanes of this warp emit.
+        let mut s = c;
+        let mut off = 1;
+        while off < WARP_SIZE {
+            let up = warp::shuffle_up_sync(FULL_MASK, s, off);
+            if lane >= off {
+                s += up;
+            }
+            off <<= 1;
+        }
+        if lane == WARP_SIZE - 1 {
+            unsafe { WARP_COUNTS[warp_id] = s };
+        }
+        thread::sync_threads();
+
+        if tid == 0 {
+            let mut prefix = 0u32;
+            for w in 0..WARPS {
+                let count = unsafe { WARP_COUNTS[w] };
+                unsafe { WARP_COUNTS[w] = prefix };
+                prefix += count;
+            }
+        }
+        thread::sync_threads();
+
+        let mut out = offsets[bid as usize] + unsafe { WARP_COUNTS[warp_id] } + (s - c);
+        let mut m = word;
+        while m != 0 {
+            let slot = i * WARP_SIZE + m.trailing_zeros();
+            // SAFETY: the block prefixes and per-word ranks cover exactly the
+            // allocated survivor range, once each, and `repeat` has a byte for
+            // each; a set bit is a slot the gate wrote, so its anchor exists
+            // and its bases are inside the two sequences; an entry's slot is
+            // read only below `n_hits`.
+            unsafe {
+                *survivor_ids.get_unchecked_mut(out as usize) = slot;
+                let anchor = *anchor_ptr.add(slot as usize);
+                let (r, q) = (anchor as u32, (anchor >> 32) as u32);
+                let mut same = 0u8;
+                if r > 0 && q > 0 {
+                    let before = anchor - 0x1_0000_0001;
+                    let entry = *table.add(anchor_slot(before, table_mask) as usize);
+                    let other = entry as u32;
+                    if (entry >> 32) as u32 == epoch
+                        && other < n_hits
+                        && (*bits.get_unchecked((other / WARP_SIZE) as usize)
+                            >> (other % WARP_SIZE))
+                            & 1
+                            != 0
+                        && *anchor_ptr.add(other as usize) == before
+                    {
+                        let rb = *ref_seq.get_unchecked((r - 1) as usize) as usize;
+                        let qb = *query_seq.get_unchecked((q - 1) as usize) as usize;
+                        if *sub_mat.get_unchecked(rb * NUC + qb) > 0 {
+                            same = 1;
+                        }
+                    }
+                }
+                *repeat.add(out as usize) = same;
+            }
             out += 1;
             m &= m - 1;
         }
@@ -3526,6 +3720,10 @@ pub mod device {
         log4: f64,
         #[allow(unused_variables)] anchor_ptr: *const u64,
         #[allow(unused_variables)] survivor_ptr: *const u32,
+        // A byte per survivor, set where its HSP is its neighbour's
+        // (`emit_bits_runs`); read only when `repeats` is not 0.
+        #[allow(unused_variables)] repeat_ptr: *const u8,
+        #[allow(unused_variables)] repeats: u32,
         mut hsp: DisjointSlice<SegmentPair>,
         mut done: DisjointSlice<u32>,
         // Written only under the `counters` feature; the clean build compiles
@@ -3576,6 +3774,9 @@ pub mod device {
                 unsafe { TERM[w] = 0 };
             }
             let hid = hid0 + w as u32;
+            // Set by lane 0 for a survivor that is not extended.
+            #[allow(unused_mut)]
+            let mut repeat_lane = 0u32;
             if lane_id == 0 {
                 let src = if hid < num_hits { hid } else { hid0 };
                 #[cfg(not(feature = "dense-anchors"))]
@@ -3590,6 +3791,11 @@ pub mod device {
                 let (ref_start, query_start) = unsafe {
                     let original = *survivor_ptr.add(src as usize);
                     let anchor = *anchor_ptr.add(original as usize);
+                    // A survivor whose HSP is its neighbour's
+                    // is not extended (`emit_bits_runs` has the reasoning).
+                    if repeats != 0 && hid < num_hits && *repeat_ptr.add(hid as usize) != 0 {
+                        repeat_lane = 1;
+                    }
                     (anchor as u32, (anchor >> 32) as u32)
                 };
                 unsafe {
@@ -3607,6 +3813,27 @@ pub mod device {
             // needs no commit restructuring — the value never changes.
             let hit_ref_loc = unsafe { REF_LOC[w] };
             let hit_query_loc = unsafe { QUERY_LOC[w] };
+
+            // A repeat of its neighbour leaves the record of a
+            // rejected hit and takes the next survivor.
+            #[cfg(feature = "dense-anchors")]
+            if warp::shuffle_sync(FULL_MASK, repeat_lane, 0) != 0 {
+                if lane_id == 0 {
+                    // SAFETY: lane 0 set the flag only for `hid < num_hits`.
+                    unsafe {
+                        *hsp.get_unchecked_mut(hid as usize) = SegmentPair {
+                            ref_start: hit_ref_loc,
+                            query_start: hit_query_loc,
+                            len: 0,
+                            score: 0,
+                        };
+                        *done.get_unchecked_mut(hid as usize) = 0;
+                    }
+                }
+                warp::sync_mask(FULL_MASK);
+                hid0 += NUM_WARPS as u32 * num_blocks;
+                continue;
+            }
 
             // Score both extensions with the production warp mapping,
             // but keep only the state needed for X-drop and the maximum score.

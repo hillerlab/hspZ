@@ -66,6 +66,7 @@ pub(crate) fn compare(args: &CompareArgs) -> Fallible<()> {
         no_async_seed_copy: false,
         time: false,
         hit_stats: false,
+        diagonal_runs: false,
         cpu_only: false,
         dump_raw: None,
         // `compare` is oracle parity only. The oracle writes a
