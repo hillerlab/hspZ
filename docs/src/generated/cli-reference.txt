@@ -97,6 +97,8 @@ Options:
           Report the full wall-time accounting
   -d, --hit-stats
           Report the hits-per-seed distribution
+      --diagonal-runs
+          Extend a run of score-gate survivors on one diagonal once instead of once per seed. For close genomes (a primate against a primate), where every seed of an aligned stretch extends to the same HSP; nothing to gain between distant ones. The output is the same; `#raw HSPs` then counts the records made, which is fewer
   -u, --cpu-only
           Stop after CPU preprocessing and report seed/hit counts. Needs no GPU
       --dump-raw <DUMP_RAW>
@@ -215,6 +217,8 @@ Options:
           Report the full wall-time accounting
   -d, --hit-stats
           Report the hits-per-seed distribution
+      --diagonal-runs
+          Extend a run of score-gate survivors on one diagonal once instead of once per seed. For close genomes (a primate against a primate), where every seed of an aligned stretch extends to the same HSP; nothing to gain between distant ones. The output is the same; `#raw HSPs` then counts the records made, which is fewer
   -u, --cpu-only
           Stop after CPU preprocessing and report seed/hit counts. Needs no GPU
       --dump-raw <DUMP_RAW>

@@ -112,6 +112,10 @@ echo "--- max_hits chunking fallback ---"
 # extension work must be partition-invariant (same raw HSPs), and the run must be
 # deterministic. The FINAL count legitimately differs: KegAlign dedups per chunk,
 # so the partition is semantically load-bearing, not just a memory bound.
+# The raw count is of every survivor's extension, which is what a run without
+# --diagonal-runs gives (HSPZ_DIAGONAL_RUNS=0 says so here): with the runs taken
+# once per chunk, how many records are left does follow the partition. The same
+# capped run with every chunk on it (HSPZ_DIAGONAL_RUNS=1) must write the same files.
 #
 # Guarded on the test data, and on a non-empty raw count. Without the guard this
 # check passed vacuously in any fresh environment: with no apple.fasta.gz both arms
@@ -119,15 +123,16 @@ echo "--- max_hits chunking fallback ---"
 # directories both succeed and it printed `PASS ... ()`. The non-empty assertion
 # covers the same failure with the data present but hspZ crashing.
 if [ -f "$TESTDATA/apple.fasta.gz" ] && [ -f "$TESTDATA/orange.fasta.gz" ]; then
-    fb() { "$HSPZ" run --reference "$TESTDATA/apple.fasta.gz" --query "$TESTDATA/orange.fasta.gz" \
+    fb() { HSPZ_DIAGONAL_RUNS=${3:-0} "$HSPZ" run --reference "$TESTDATA/apple.fasta.gz" --query "$TESTDATA/orange.fasta.gz" \
             --output "$1" ${2:+--max-hits $2} 2>&1 | tr -d ' '; }
-    mkdir -p "$WORK/fb_def" "$WORK/fb_cap" "$WORK/fb_cap2"
+    mkdir -p "$WORK/fb_def" "$WORK/fb_cap" "$WORK/fb_cap2" "$WORK/fb_cap3"
     raw_def=$(fb "$WORK/fb_def" | grep -o '#rawHSPs:[0-9]*')
     raw_cap=$(fb "$WORK/fb_cap" 1000 | grep -o '#rawHSPs:[0-9]*')
     fb "$WORK/fb_cap2" 1000 >/dev/null
+    fb "$WORK/fb_cap3" 1000 1 >/dev/null
     printf '%-24s ' "max_hits_fallback"
     if [ -n "$raw_def" ] && [ "$raw_def" = "$raw_cap" ] \
-       && diff -r "$WORK/fb_cap" "$WORK/fb_cap2" >/dev/null; then
+       && diff -r "$WORK/fb_cap" "$WORK/fb_cap2" >/dev/null && diff -r "$WORK/fb_cap" "$WORK/fb_cap3" >/dev/null; then
         printf 'PASS  raw HSPs partition-invariant (%s), chunked run deterministic\n' "$raw_cap"
         pass=$((pass+1))
     else

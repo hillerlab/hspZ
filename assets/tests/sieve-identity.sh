@@ -49,8 +49,9 @@ arm() {
   # with those of before round 114 (a vote per bucket), so an arm compares the group kernel and the bucket kernels
   # as well as the sieve; an arm's own ENVV may override that. Since round 126 it also keeps the full batch tail
   # (the done scan and the compaction for every chunk) and packs its query per unit, so every arm compares the
-  # host filter of small chunks and the pack cache too.
-  env HSPZ_FIND_HITS_GROUPS=0 HSPZ_BUCKET_VOTES=loop HSPZ_TAIL=0 HSPZ_QUERY_PACK_CACHE=0 ${ENVV:-} HSPZ_GATE_SIEVE=0 "$H0" run -r "$ref" -q "$qry" -o "$W/$name.0" --max-hits "${MAXH:-16711680}" "$@" \
+  # host filter of small chunks and the pack cache too. It also extends every survivor, so every arm compares
+  # a run of survivors on a diagonal taken once, wherever the test side takes it, against all of them extended.
+  env HSPZ_FIND_HITS_GROUPS=0 HSPZ_BUCKET_VOTES=loop HSPZ_TAIL=0 HSPZ_QUERY_PACK_CACHE=0 HSPZ_SETTLE_THREAD=0 ${ENVV:-} HSPZ_GATE_SIEVE=0 HSPZ_DIAGONAL_RUNS=0 "$H0" run -r "$ref" -q "$qry" -o "$W/$name.0" --max-hits "${MAXH:-16711680}" "$@" \
     2> "$W/$name.0.err" || { echo "$name: control run failed"; tail -3 "$W/$name.0.err"; fail=$((fail+1)); return; }
   env ${ENVV:-} HSPZ_GATE_SIEVE_CHECK=1 "$H1" run -r "$ref" -q "$qry" -o "$W/$name.1" --max-hits "${MAXH:-16711680}" --time "$@" \
     2> "$W/$name.1.err" || { echo "$name: sieve run failed"; tail -3 "$W/$name.1.err"; fail=$((fail+1)); return; }
@@ -311,6 +312,32 @@ for a in fold-released fold-released-device-seeds; do
 done
 grep -q 'transition fold' "$W/fold-off.1.err" && { echo "fold-off: the fold was built"; fail=$((fail+1)); }
 
+# The fold on a reference of more than eight buckets (16 and 31 on the fixture). Its plain tables have no words
+# of counts per bucket, so the bucket order is written from the folded table's rows alone, and a batch sent again
+# with its plain seeds takes the count and the scatter.
+for sh in 22 21; do
+  FW="HSPZ_REF_BUCKETS=1 HSPZ_REF_BUCKET_SHIFT=$sh"
+  ENVV="$FW HSPZ_FOLD=check" arm fold-wide-$sh-check on "$R" "$Q"
+  ENVV="$FW HSPZ_FOLD=1 HSPZ_HITS_BUCKETED=check" arm fold-wide-$sh-bucketed-check on "$R" "$Q"
+  ENVV="$FW HSPZ_FOLD=1 HSPZ_FOLD_COUNT=0" arm fold-wide-$sh-three-counts on "$R" "$Q"
+  MAXH=1700000 ENVV="$FW HSPZ_FOLD=1" arm fold-wide-$sh-cut-batches on "$R" "$Q" -C 60000
+  MAXH=4000000 ENVV="$FW HSPZ_FOLD=1 HSPZ_FOLD_CAPACITY=3000000" arm fold-wide-$sh-released on "$R" "$Q"
+  grep -q '^  transition fold: .* (checked against the host.s)' "$W/fold-wide-$sh-check.1.err" \
+    || { echo "fold-wide-$sh-check: the tables were not checked"; fail=$((fail+1)); }
+  for a in fold-wide-$sh-check fold-wide-$sh-bucketed-check fold-wide-$sh-three-counts; do
+    grep -q '^transition fold: 1 reference tables folded, [1-9][0-9]* batches on them, 0 sent again' "$W/$a.1.err" \
+      || { echo "$a: the batches were not on the folded tables"; fail=$((fail+1)); }
+  done
+  grep -q '^bucket order from the seeds check: .* every bucket the same anchors' "$W/fold-wide-$sh-bucketed-check.1.err" \
+    || { echo "fold-wide-$sh-bucketed-check: the check did not run"; fail=$((fail+1)); }
+  grep -q '^transition fold: 1 reference tables folded, [1-9][0-9]* batches on them, [1-9][0-9]* sent again .* 0 tables dropped' "$W/fold-wide-$sh-cut-batches.1.err" \
+    || { echo "fold-wide-$sh-cut-batches: not both folded batches and batches sent again"; fail=$((fail+1)); }
+  grep -q '^  ref_bucket_scatter' "$W/fold-wide-$sh-cut-batches.1.err" \
+    || { echo "fold-wide-$sh-cut-batches: the batches sent again did not take the scatter"; fail=$((fail+1)); }
+  grep -q '^  transition fold: dropped for this reference, a chunk needs its memory' "$W/fold-wide-$sh-released.1.err" \
+    || { echo "fold-wide-$sh-released: the fold was not dropped for a chunk"; fail=$((fail+1)); }
+done
+
 # Round 126: the switches of 0.1.2. The fused folded count against the three kernels it stands for; the batch
 # tail with the full grid and the done scan (the control's, so here the test side has it too and the arm is
 # sieve against plain gate under it); the query packed per unit.
@@ -325,6 +352,99 @@ grep -q '^batch tail: [1-9][0-9]* chunks had their HSPs filtered on the host' "$
 grep -q '^batch tail' "$W/tail-full.1.err" && { echo "tail-full: a chunk was filtered on the host"; fail=$((fail+1)); }
 grep -q '^  scan_blocks (done)' "$W/tail-full.1.err" || { echo "tail-full: the done scan did not run"; fail=$((fail+1)); }
 grep -q 'find_hits (none)' "$W/defaults.1.err" && { echo "defaults: an empty stage was timed"; fail=$((fail+1)); }
+
+# Round 128 (0.1.3): the settle thread. The control sorts and deduplicates on the batch loop's thread, where round 121
+# put it; here the test side does too, on the fixture and on the satellite pair (the chunks with the most raw
+# HSPs), and the default arm has to report its thread.
+ENVV="$FB HSPZ_SETTLE_THREAD=0" arm settle-inline on "$R" "$Q"
+ENVV="HSPZ_SETTLE_THREAD=0" arm settle-inline-satellite on "$W/sat_ref.fa" "$W/sat_qry.fa" -C 2000
+grep -q '^settle thread: [1-9][0-9]* chunks sorted and deduplicated off the batch loop' "$W/defaults.1.err" || { echo "defaults: no chunk went to the settle thread"; fail=$((fail+1)); }
+grep -q '^settle thread' "$W/settle-inline.1.err" && { echo "settle-inline: the settle thread ran"; fail=$((fail+1)); }
+grep -q '^  host sort + dedup ' "$W/settle-inline.1.err" || { echo "settle-inline: the batch loop did not sort"; fail=$((fail+1)); }
+
+# A run of survivors on one diagonal extended once: asked for with `--diagonal-runs`, off otherwise. A chunk
+# then takes it when the chunk before it had more than 4,096 survivors (`HSPZ_DIAGONAL_RUNS=auto` is the same
+# rule), which the fixture's chunks have not: `1` takes it for every chunk, and `check` also extends every
+# chunk both ways and compares what the host keeps of the two; it must find no chunk that differs, and on a
+# close pair most of the accepted records must not have been made. The close pair is 600 kbp of the reference with a substitution
+# every 311 bases and three short deletions. With and without the reference buckets, whose survivors are
+# places in two different lists of anchors.
+python3 - "$R" "$W" <<'PY'
+import sys
+ref, out = sys.argv[1:3]
+seq = bytearray()
+for line in open(ref, "rb"):
+    if not line.startswith(b">"):
+        seq += line.strip()
+    if len(seq) >= 30_700_000:
+        break
+part = seq[30_000_000:30_600_000]
+swap = {65: 67, 67: 71, 71: 84, 84: 65, 97: 99, 99: 103, 103: 116, 116: 97}
+for i in range(155, len(part), 311):
+    part[i] = swap.get(part[i], part[i])
+for at, n in ((450_000, 7), (300_000, 40), (150_000, 3)):
+    del part[at:at + n]
+with open(out + "/near_qry.fa", "wb") as f:
+    f.write(b">near\n")
+    for i in range(0, len(part), 60):
+        f.write(part[i:i + 60] + b"\n")
+PY
+DR="HSPZ_DIAGONAL_RUNS=check"
+ENVV="$DR" arm runs-check on "$R" "$Q"
+ENVV="$DR" arm runs-check-2400 on "$R" "$Q" -H 2400
+ENVV="$DR" arm runs-check-minus on "$R" "$Q" -S minus
+ENVV="$DR" arm runs-check-noentropy on "$R" "$Q" -E
+ENVV="$DR HSPZ_REF_BUCKETS=0" arm runs-check-no-buckets on "$R" "$Q"
+ENVV="$DR HSPZ_REF_BUCKETS=1" arm runs-check-buckets on "$R" "$Q"
+ENVV="$DR" arm runs-check-near on "$R" "$W/near_qry.fa"
+ENVV="$DR HSPZ_REF_BUCKETS=0" arm runs-check-near-no-buckets on "$R" "$W/near_qry.fa"
+ENVV="$DR HSPZ_REF_BUCKETS=1" arm runs-check-near-buckets on "$R" "$W/near_qry.fa"
+MAXH=1700000 ENVV="$DR" arm runs-check-near-chunks on "$R" "$W/near_qry.fa" -C 60000
+ENVV="$DR HSPZ_DIAGONAL_TABLE_FACTOR=1 HSPZ_DIAGONAL_TABLE_BITS=12" arm runs-check-near-full-table on "$R" "$W/near_qry.fa"
+ENVV="$DR HSPZ_TAIL=0" arm runs-check-near-tail-full on "$R" "$W/near_qry.fa"
+ENVV="$DR" arm runs-check-satellite on "$W/sat_ref.fa" "$W/sat_qry.fa" -C 2000
+ENVV="HSPZ_DIAGONAL_RUNS=0" arm runs-off on "$R" "$W/near_qry.fa"
+ENVV="HSPZ_DIAGONAL_RUNS=1" arm runs-every-chunk on "$R" "$Q"
+ENVV="HSPZ_DIAGONAL_RUNS=1" arm runs-every-chunk-near on "$R" "$W/near_qry.fa"
+MAXH=1700000 ENVV="HSPZ_DIAGONAL_RUNS=1" arm runs-every-chunk-near-chunks on "$R" "$W/near_qry.fa" -C 60000
+ENVV="HSPZ_DIAGONAL_RUNS=1" arm runs-every-chunk-satellite on "$W/sat_ref.fa" "$W/sat_qry.fa" -C 2000
+ENVV="HSPZ_DIAGONAL_RUNS=auto" arm runs-rule-near on "$R" "$W/near_qry.fa"
+ENVV="HSPZ_DIAGONAL_RUNS=auto" arm runs-rule on "$R" "$Q"
+for a in runs-check runs-check-2400 runs-check-minus runs-check-noentropy runs-check-no-buckets runs-check-buckets \
+         runs-check-near runs-check-near-no-buckets runs-check-near-buckets runs-check-near-chunks \
+         runs-check-near-full-table runs-check-near-tail-full runs-check-satellite; do
+  grep -q '^diagonal runs check: [1-9][0-9]* chunks, .* 0 chunks whose kept HSPs differ$' "$W/$a.1.err" \
+    || { echo "$a: the check did not run or found a chunk that differs"; fail=$((fail+1)); }
+done
+# On the close pair more than half of the accepted records are not made; with a full table fewer, but some.
+near() { grep '^diagonal runs check' "$W/$1.1.err" | sed -E 's/.* ([0-9]+) of ([0-9]+) accepted records not made.*/\1 \2/'; }
+for a in runs-check-near-no-buckets runs-check-near-buckets runs-check-near; do
+  read -r nm acc <<< "$(near $a)"; [ "${nm:-0}" -gt 0 ] && [ $((2 * nm)) -gt "${acc:-0}" ] \
+    || { echo "$a: $nm of $acc accepted records not made, expected more than half"; fail=$((fail+1)); }
+done
+read -r nm2 acc2 <<< "$(near runs-check-near-full-table)"; [ "${nm2:-0}" -gt 0 ] && [ "${nm2:-0}" -lt "${nm:-0}" ] \
+  || { echo "runs-check-near-full-table: $nm2 not made against $nm with the table at its size"; fail=$((fail+1)); }
+grep -q '^diagonal runs' "$W/runs-off.1.err" && { echo "runs-off: the check ran"; fail=$((fail+1)); }
+# The raw count says who took it: every chunk of the forced arm, the chunks after a large one under the rule
+# (the close pair's are large, the fixture's are not), none without the option.
+rawof() { grep -m1 '^#raw HSPs' "$W/$1.err" | tr -dc '0-9'; }
+[ "$(rawof runs-every-chunk-near.1)" -lt "$(rawof runs-off.1)" ] || { echo "runs-every-chunk-near: no record fewer"; fail=$((fail+1)); }
+[ "$(rawof runs-rule-near.1)" -lt "$(rawof runs-off.1)" ] && [ "$(rawof runs-rule-near.1)" -ge "$(rawof runs-every-chunk-near.1)" ] \
+  || { echo "runs-rule-near: $(rawof runs-rule-near.1) records, between $(rawof runs-every-chunk-near.1) and $(rawof runs-off.1) expected"; fail=$((fail+1)); }
+[ "$(rawof runs-rule.1)" = "$(rawof defaults.0)" ] || { echo "runs-rule: the fixture's small chunks took the runs"; fail=$((fail+1)); }
+[ "$(rawof runs-every-chunk.1)" -lt "$(rawof defaults.0)" ] || { echo "runs-every-chunk: no record fewer on the fixture"; fail=$((fail+1)); }
+[ "$(rawof defaults.1)" = "$(rawof defaults.0)" ] || { echo "defaults: runs were taken without the option"; fail=$((fail+1)); }
+# The option itself: the same files as without it, the rule's record count.
+rm -rf "$W/flag.on" "$W/flag.off"; mkdir -p "$W/flag.on" "$W/flag.off"
+env -u HSPZ_DIAGONAL_RUNS "$H1" run -r "$R" -q "$W/near_qry.fa" -o "$W/flag.on" --max-hits 16711680 --time --diagonal-runs > /dev/null 2> "$W/flag.on.err"
+env -u HSPZ_DIAGONAL_RUNS "$H1" run -r "$R" -q "$W/near_qry.fa" -o "$W/flag.off" --max-hits 16711680 --time > /dev/null 2> "$W/flag.off.err"
+diff -r "$W/flag.on" "$W/flag.off" > /dev/null && [ -n "$(ls "$W/flag.on")" ] || { echo "--diagonal-runs: the files differ from a run without it"; fail=$((fail+1)); }
+[ "$(rawof flag.on)" -lt "$(rawof flag.off)" ] || { echo "--diagonal-runs: no record fewer"; fail=$((fail+1)); }
+[ -n "${KEEP:-}" ] || rm -rf "$W/flag.on" "$W/flag.off"
+[ "$(grep -m1 '^#raw HSPs' "$W/runs-off.1.err")" = "$(grep -m1 '^#raw HSPs' "$W/runs-off.0.err")" ] \
+  || { echo "runs-off: its raw HSPs are not the control's"; fail=$((fail+1)); }
+[ "$(grep -m1 '^#HSPs' "$W/runs-check-near.1.err")" = "$(grep -m1 '^#HSPs' "$W/runs-off.1.err")" ] \
+  || { echo "runs-check-near: its HSP count is not the one with every survivor extended"; fail=$((fail+1)); }
 
 echo
 grep -L 'find_hits by groups check: .* equal to the per-seed kernel' "$W"/find-hits-check*.1.err 2>/dev/null | grep -q . \

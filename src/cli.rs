@@ -242,6 +242,13 @@ pub(crate) struct RunArgs {
     /// Report the hits-per-seed distribution.
     #[arg(short = 'd', long)]
     pub(crate) hit_stats: bool,
+    /// Extend a run of score-gate survivors on one diagonal once instead of
+    /// once per seed. For close genomes (a primate against a primate), where
+    /// every seed of an aligned stretch extends to the same HSP; nothing to
+    /// gain between distant ones. The output is the same; `#raw HSPs` then
+    /// counts the records made, which is fewer.
+    #[arg(long)]
+    pub(crate) diagonal_runs: bool,
     /// Stop after CPU preprocessing and report seed/hit counts. Needs no GPU.
     #[arg(short = 'u', long)]
     pub(crate) cpu_only: bool,

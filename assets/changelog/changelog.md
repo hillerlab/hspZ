@@ -36,6 +36,164 @@
 
 All notable changes to `hspZ` are documented here, newest first.
 
+## [0.1.3] — 2026-11-25
+
+Three exact speed-ups that are on by default, one that is asked for, and one correction. Every byte of the
+output is the same as with 0.1.2. Each speed-up is for a kind of run: one whose batches bring back many
+HSPs, which is what close genomes do (the settle thread, and `--diagonal-runs` for those who ask); one
+started where the driver cannot keep its compiled kernels (a container without a writable home), or one
+that reads 2bit; and one whose reference has a bin of more than eight windows (a chromosome, or packed
+scaffolds, over 536.9 Mbp). hg38 × mm39 from FASTA with the driver's cache on one A100 is none of them and
+takes the 322 s it took. A worker has one more thread, and up to two batches' raw HSPs can wait for it.
+
+**A pass's HSPs are sorted and deduplicated on a thread of their own** (`HSPZ_SETTLE_THREAD`, on unless
+`0`). Since 0.1.1 a batch's sort and dedup ran under the next batch's score gate, which hides it where the
+gate is the longer of the two. Between close genomes it is not: a batch over an aligned stretch brings back
+one HSP per seed (hs1 against the chimpanzee: 233 million raw HSPs for 1.4 million kept in the first work
+unit), its sort outlasts the gate and the card waits for the host. The batch loop now hands each batch's
+chunks to the thread and goes on. The thread settles them in the order they were sent, one `MAX_HITS` chunk
+at a time as before, so every interval's HSPs are the same sequence. A chunk of 262,144 HSPs or more is
+sorted on the worker's threads: two HSPs that tie in either of the two orders are the same record, so any
+sort gives the sequence the stable one gave, and whether an HSP is kept depends only on it and the input
+element before it. When two batches are waiting for the thread the loop waits for it, as it did when it
+sorted them itself. `--dump-raw` and `HSPZ_LEAN_BATCHES=0` keep the sort inside its batch.
+
+hs1 × HLpanTro7 (the T2T chimpanzee), one A100 80GB, as a primate pair is run in production
+(`--hspthresh 4500 -D`, 24 threads), the thread off and on interleaved on the same card, 12,991,981 HSPs and
+the same bytes in every run:
+
+| one card | thread off | 0.1.3 | |
+| --- | ---: | ---: | --- |
+| without `--time` | 479.2, 479.9 s | **456.8, 456.8 s** | −4.7% |
+| with `--time` | 492.4 s | **468.6 s** | −4.8% |
+
+The card's work is the same, 426 s in both; it is busy for 91.0% of the run instead of 86.5%. The sort and
+dedup took 66.6 s on the batch loop and take 54.5 s on the thread, where 517 of the 118,833 chunks were
+sorted on more than one thread. Peak RSS 22.3 → 22.5 GB.
+
+hg38 × mm39, where 0.02% of the anchors become HSPs, is unchanged, as it should be: 322.3, 322.0 s with the thread off and 322.0, 321.9 s with it, on the same
+card without `--time`, the frozen bytes in every run.
+
+**`run --diagonal-runs`: a run of survivors on one diagonal is extended once** (new, off unless asked
+for). Between close genomes every seed of an aligned stretch passes the score gate and extends to the same
+HSP: hs1 against the chimpanzee makes 2.0 billion accepted records for the 13.0 million it keeps, each one
+extended on the card, copied to the host, sorted and dropped as a copy. A survivor whose neighbour one base
+back on its diagonal also survived in the same chunk, with a base between the two that scores above zero,
+gives that neighbour's record: from the neighbour the right extension rises through that base and goes on
+as this one's with every score and every maximum higher by the same amount, and this one's left extension
+starts with that base and goes on as the neighbour's, so both end at the same bases with the same total.
+With the option such a survivor is not extended. The survivor count enters every survivor in a table on the
+card by its two positions, the emission asks the table for each survivor's neighbour and proves the answer
+(the entry has to name a survivor of the chunk at exactly that pair of positions), and `find_hsps` skips the
+ones it marked. No launch is added. The first survivor of a run has no neighbour and is always extended,
+and the host's dedup dropped the others as copies of it, so the kept HSPs are the same sequence.
+
+It is an option because it is for close genomes only. Between distant ones there is nothing to take: hg38 ×
+mm39 with every chunk on this path was 0.5% slower, the two kernels doing more per launch for chunks that
+bring back a thousand survivors. With the option a chunk takes the path when the chunk before it brought
+back more than 4,096 survivors, which is what chunks over an aligned stretch do.
+
+hs1 × HLpanTro7, one A100 80GB, `--hspthresh 4500 -D`, 24 threads, with and without the option interleaved
+on the same card, 12,991,981 HSPs and the same bytes in every run:
+
+| one card | without | `--diagonal-runs` | |
+| --- | ---: | ---: | --- |
+| without `--time` | 454.2, 454.8 s | **445.0, 445.4 s** | −2.0% |
+| accepted records made | 1,999,075,513 | 537,600,513 | |
+
+The card is busy 6.9 s less (`find_hsps` 14.8 → 7.1 s, most of what is left being its 130,564 launches)
+and the copies of accepted records take 1.4 s instead of 3.2 s; the sort and dedup thread has 15.5 s of
+work instead of 54.1 s. Without the option a run is what it was: 454.6 s on that pair in the same
+session, and hg38 × mm39 320.7 s against 320.9 s before.
+
+What the option changes besides the time: `#raw HSPs`, and the raw column of the unit ledger, count the
+records made instead of every survivor's accepted extension, which follows how the hits fall into chunks;
+`#HSPs` and the output do not change. `HSPZ_DIAGONAL_RUNS` decides over the option: `auto` is the option,
+`1` takes the path for every chunk, `0` for none, and `check` takes it for every chunk, extends each chunk
+both ways, compares what the host would keep of the two and reports `diagonal runs check: … chunks whose
+kept HSPs differ` (a whole hs1 × chimpanzee run: 130,564 chunks, 2.03 billion survivors, 1.66 of 2.00
+billion accepted records not made, no chunk differs). The table takes 8 to 32 MiB of device memory per
+worker, and a worker that cannot get it extends every survivor and says so. `--dump-raw`, `--hit-stats` and
+`--paired` extend every survivor.
+
+**The kernels are loaded once per worker.** Every engine loaded the compiled kernels again, so a run paid
+for them once per reference visit and `run --paired` once per batch. Where the driver keeps its compiled
+code that is 3 to 12 ms. Where it cannot, in a container without a writable home (`apptainer exec
+--no-home`, unless `CUDA_CACHE_PATH` names a writable directory), it is about a second with the card idle:
+six of them in a run on a human-sized reference. A worker now loads them once after its context and each
+engine takes a handle. `--time` shows one `module load / JIT` call per worker.
+
+**2bit input is read by hspZ itself, on the run's threads.** The file is read whole by positional reads on
+up to 16 threads and decoded by a table of four bases per packed byte, in tasks of 4 Mbp; each task writes
+its part of the N blocks and then lower-cases its part of the masked blocks, so the records are byte for
+byte the ones 0.1.2 read (an N inside a masked run is `n`). The `twobit` crate it replaces read one packed
+byte at a time on one thread and searched its list of sequences by name for every sequence, so its time
+grew with the square of their number. Two things change beyond time: version 1 files (64-bit offsets, what
+`faToTwoBit -long` writes) are read instead of refused, and a file that holds one name twice gives each
+record its own bases (0.1.2 gave the first one's to both).
+
+One A100 80GB, 24 threads, 0.1.3's first commit against this one, interleaved without `--time`, the same
+bytes in every run of a pair. "No cache" is a run with `CUDA_CACHE_DISABLE=1`, which costs what a
+container without a writable home costs:
+
+| one card | before | now | |
+| --- | ---: | ---: | --- |
+| zebrafish × medaka, 2bit, no cache | 40.2, 40.5 s | **38.1, 38.1 s** | −5.5% |
+| hg38 × mm39, 2bit, no cache | 326.0, 326.3 s | **320.6, 319.5 s** | −1.9% |
+| two turtles, one in 76,388 scaffolds, 2bit, no cache | 229.2, 231.1 s | **212.4, 212.0 s** | −7.8% |
+| hg38 × mm39, FASTA, no cache | 326.9, 326.6 s | **323.0, 322.8 s** | −1.2% |
+| hg38 × mm39, FASTA, with the cache | 322.4, 322.3 s | 322.1, 323.3 s | unchanged |
+
+hg38's 2bit is read in 0.25 s instead of 2.6 s (5.7 s inside the release container), the turtle's in
+0.37 s instead of about 16 s. A reference visit follows the one before it after 0.6 s instead of 1.3 s:
+not a second less, because the next engine's tables take a quarter of a second longer to upload when
+nothing goes before them. With this reader 2bit is the faster input: from 2bit without a cache the pair
+takes 320 s, from FASTA with one 322 s.
+
+**The transition fold for reference bins of more than eight windows.** The bucket order written from the
+seeds keeps a word per k-mer with its hits per window in four bits, which holds eight windows, and the fold
+(0.1.1) asked for those words. A reference bin over 536.9 Mbp, nine or more of the 64 MiB windows, had
+neither: its visits ran with plain seeds, a count and a scatter of their anchors, at 1.4 times their
+neighbours' GPU time per hit. The folded table carries a row of window edges for every k-mer and its two kernels read
+nothing else, for up to 32 windows, so the fold is now built for such a bin too. A
+batch of it that comes back over `--max-hits` is sent again with its plain seeds and takes the count and
+the scatter, as all of its batches did. No kernel changed. The rows take 1,024 MiB for 9 to 15 windows,
+which is what eight take, and 2,048 MiB for 16 to 31, inside the fold's own memory rule.
+
+Alligator × saltwater crocodile, half genomes (the third reference bin is 558.8 Mbp), one A100 80GB, 24
+threads, interleaved without `--time`, the same bytes in every run:
+
+| one card | before | now | |
+| --- | ---: | ---: | --- |
+| two sessions | 82.4, 82.5, 82.4, 82.8 s | **72.0, 71.9, 71.6, 71.8 s** | −13.0% |
+| that bin's visit, GPU time | 37.0 s | 26.2 s | |
+
+A bin of at most eight windows takes the path it took: the human and mouse references have none larger.
+
+**Free host memory under a memory cgroup no longer counts the file cache as used** (a correction; no
+output changes). The check that decides whether a run starts, prefetches the next reference bin and keeps
+its packed query bins took the cgroup's limit less `memory.current`, and `memory.current` counts the page
+cache: a container that had just read or downloaded its inputs showed them as used memory and could be
+refused, or run without its prefetch, on a host with room. The charge is now `memory.current` less the
+file lists of `memory.stat` (shared memory and tmpfs stay charged), at every level of the hierarchy, in
+both cgroup versions, and the answer is never above the machine's `MemAvailable`. Under a 6 GiB limit with
+a 2.5 GB file written and read inside it, a run's host budget is 5,426 MiB instead of 3,278 MiB.
+`HSPZ_HOST_MEMORY_BYTES` still overrides the check.
+
+Checked on the release's own tree and binary: 231 unit tests (five new since 0.1.2: the threaded dedup
+against the serial one, the sort in both orders, the 2bit reader against the format's definition in both
+byte orders and versions, a damaged 2bit file, the reader against the `twobit` crate; one more takes a
+real assembly from the environment); clippy on five feature sets; the sieve identity suite on an A100 (93
+arms, twelve new: the thread off on the fixture and on the satellite pair, and the fixture at 16 and 31
+windows with the folded tables against the host's, every window's anchors against the scatter's, the
+three counts, batches cut and sent again, and the fold released), every arm byte-identical; `run --paired`
+cut into 1, 13 and 44 batches, the bytes of the build before these changes.
+The release's own binary, built on the A100 node, gives the bytes of every earlier build on the fixture,
+on the first work unit of hg38 × mm39, on zebrafish × medaka from 2bit without a cache (one kernel load;
+39.7 s with `--time`) and on the alligator pair (70.4 s).
+Not measured: more than one card; any card other than an A100; the container itself (the cache switch
+stands in for it); a reference whose every bin is over eight windows.
+
 ## [0.1.2] — 2026-11-20
 
 Three exact speed-ups, on by default, and four corrections that change no output. Every byte of the output

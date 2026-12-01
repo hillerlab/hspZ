@@ -1136,6 +1136,27 @@ pub struct Engine {
     #[cfg(not(feature = "counters"))]
     scr_stats: DeviceBuffer<u64>,
     buf_reduced: DeviceBuffer<SegmentPair>,
+    /// A chunk's survivors by anchor (`count_bits_keyed`), entries
+    /// of `epoch << 32 | slot`. Grown zeroed and never cleared: a chunk's epoch
+    /// is above every earlier one.
+    #[cfg_attr(not(feature = "gate-sieve"), allow(dead_code))]
+    buf_runs: DeviceBuffer<u64>,
+    /// The epoch of the last chunk whose survivors were entered.
+    #[cfg_attr(not(feature = "gate-sieve"), allow(dead_code))]
+    runs_epoch: u32,
+    /// The table's mask for the chunk at hand; 0 when its survivors were not
+    /// entered and `find_hsps` extends every one of them.
+    runs_mask: u32,
+    /// The most survivors a chunk of this engine has had: the table is sized
+    /// for it before the next chunk's count.
+    runs_high: u32,
+    /// The survivors of the engine's previous chunk: what `Auto` goes by.
+    runs_prev: u32,
+    /// A byte per survivor of the chunk at hand, set where its HSP is its
+    /// neighbour's (`emit_bits_runs`).
+    buf_repeat: DeviceBuffer<u8>,
+    /// `HSPZ_DIAGONAL_RUNS` ([`diagonal_runs_request`]).
+    diagonal_runs: DiagonalRuns,
     /// The allocation count ([`ALLOC_EPOCH`]) at the last device-memory sample:
     /// the peak can only have moved if something was allocated since.
     mem_epoch_seen: u64,
@@ -2054,17 +2075,41 @@ pub mod fold_totals {
     pub static CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 }
 
+/// The compiled kernels on one device context, shared by every engine built
+/// on it.
+///
+/// Loading them is the driver's JIT of the embedded PTX: 5 to 12 ms when its
+/// compute cache holds the module, about a second when it cannot be cached (a
+/// container without a writable home, as under `apptainer exec --no-home`).
+/// Before 0.1.3 every engine loaded them again, so a run paid that once
+/// per reference visit; a worker now loads them once and each engine takes a
+/// handle (the module is reference-counted and holds no per-engine state: its
+/// only statics are the kernels' shared-memory arrays).
+#[derive(Clone)]
+pub struct Kernels(kernels::device::LoadedModule);
+
+impl Kernels {
+    /// Loads the kernels on `ctx`, under the `module load / JIT` phase.
+    pub fn load(
+        ctx: &Arc<CudaContext>,
+        phases: &mut Phases,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let t = Instant::now();
+        let module = kernels::device::load(ctx)?;
+        phases.add("module load / JIT", t.elapsed());
+        Ok(Self(module))
+    }
+}
+
 impl Engine {
     pub fn new(
         ctx: &Arc<CudaContext>,
+        kernels: &Kernels,
         cfg: EngineConfig<'_>,
         phases: &mut Phases,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let stream = ctx.default_stream();
-
-        let t = Instant::now();
-        let module = kernels::device::load(ctx)?;
-        phases.add("module load / JIT", t.elapsed());
+        let module = kernels.0.clone();
 
         let max_hits = if cfg.max_hits > 0 {
             cfg.max_hits
@@ -2321,6 +2366,13 @@ impl Engine {
             #[cfg(not(feature = "counters"))]
             scr_stats: DeviceBuffer::<u64>::zeroed(&stream, 1)?,
             buf_reduced: unsafe { uninitialized(&stream, 0)? },
+            buf_runs: unsafe { uninitialized(&stream, 0)? },
+            runs_epoch: 0,
+            runs_mask: 0,
+            runs_high: 0,
+            runs_prev: 0,
+            buf_repeat: unsafe { uninitialized(&stream, 0)? },
+            diagonal_runs: diagonal_runs_request().unwrap_or(DiagonalRuns::Off),
             mem_epoch_seen: u64::MAX,
             pinned_slots: Vec::new(),
             pinned_ok: false,
@@ -2379,6 +2431,15 @@ impl Engine {
         engine.copy_stream.synchronize()?;
         phases.add("upload ref/query/tables", t.elapsed());
         Ok(engine)
+    }
+
+    /// `run --diagonal-runs`: a run of survivors on one diagonal is extended
+    /// once ([`DiagonalRuns`]). `HSPZ_DIAGONAL_RUNS`, where it is set, has
+    /// decided already.
+    pub fn ask_diagonal_runs(&mut self, asked: bool) {
+        if asked && diagonal_runs_request().is_none() {
+            self.diagonal_runs = DiagonalRuns::Auto;
+        }
     }
 
     /// `--paired`: uploads each pair's packed bounds and switches this engine to
@@ -4271,6 +4332,57 @@ impl Engine {
                         &mut self.pipeline_syncs,
                     )?;
                 }
+                // On the paths whose survivors are slots into the
+                // anchors `find_hsps` reads, the count also enters them in a
+                // table by anchor, for the emission to find each one's
+                // neighbour. The table is sized for the most survivors a chunk
+                // has had so far (this chunk's are not counted yet).
+                self.runs_mask = 0;
+                #[cfg(all(feature = "gate-sieve", feature = "ref-loc-buckets"))]
+                if self.diagonal_runs != DiagonalRuns::Off
+                    && (self.diagonal_runs != DiagonalRuns::Auto || self.runs_prev > SMALL_TAIL)
+                    && bits_pass
+                    && (!bucket_pass || slot_order)
+                    && !self.dump_raw
+                    && self.census.is_none()
+                    && !self.collect_hit_stats
+                    && self.paired.is_none()
+                    && cfg!(not(feature = "counters"))
+                {
+                    let want = (diagonal_table_factor() * self.runs_high as usize)
+                        .next_power_of_two()
+                        .max(1 << 20)
+                        .min(1 << diagonal_table_bits());
+                    if self.buf_runs.len() < want || self.runs_epoch == u32::MAX {
+                        // As `reserve`: a queued kernel of the chunk before
+                        // may still read the table that is given up. Zeroed,
+                        // so that what an entry holds follows from the run
+                        // alone; and again when the epochs run out.
+                        self.stream.synchronize()?;
+                        self.pipeline_syncs += 1;
+                        let len = want.max(self.buf_runs.len());
+                        self.buf_runs = unsafe { uninitialized::<u64>(&self.stream, 0)? };
+                        match DeviceBuffer::<u64>::zeroed(&self.stream, len) {
+                            Ok(table) => {
+                                self.buf_runs = table;
+                                self.runs_epoch = 0;
+                            }
+                            // The table is an economy, not a need: without the
+                            // memory for it this engine extends every survivor.
+                            Err(_) => {
+                                eprintln!(
+                                    "warning: no device memory for the table of diagonal runs ({} MiB); every survivor is extended",
+                                    len >> 17
+                                );
+                                self.diagonal_runs = DiagonalRuns::Off;
+                            }
+                        }
+                    }
+                    if self.diagonal_runs != DiagonalRuns::Off {
+                        self.runs_mask = (self.buf_runs.len() - 1) as u32;
+                        self.runs_epoch += 1;
+                    }
+                }
                 let stage = self.stage();
                 if !bits_pass {
                     unsafe {
@@ -4288,7 +4400,7 @@ impl Engine {
                     }
                 }
                 #[cfg(feature = "ref-loc-buckets")]
-                if bits_pass {
+                if bits_pass && self.runs_mask == 0 {
                     unsafe {
                         self.module.count_bits(
                             &self.stream,
@@ -4300,6 +4412,33 @@ impl Engine {
                             &self.buf_flags_bits,
                             &mut self.scr_surv_sums,
                             flag_words,
+                        )?;
+                    }
+                }
+                #[cfg(all(feature = "gate-sieve", feature = "ref-loc-buckets"))]
+                if bits_pass && self.runs_mask != 0 {
+                    // SAFETY: as `count_bits`; a set bit is a slot of the
+                    // anchors the gate just read, and the table holds
+                    // `runs_mask + 1` entries.
+                    unsafe {
+                        self.module.count_bits_keyed(
+                            &self.stream,
+                            LaunchConfig {
+                                grid_dim: (blocks, 1, 1),
+                                block_dim: (SCAN_BLOCK, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            &self.buf_flags_bits,
+                            &mut self.scr_surv_sums,
+                            flag_words,
+                            if slot_order {
+                                self.buf_sorted_anchor.cu_deviceptr() as *const u64
+                            } else {
+                                self.buf_anchor.cu_deviceptr() as *const u64
+                            },
+                            self.buf_runs.cu_deviceptr() as *mut u64,
+                            self.runs_mask,
+                            self.runs_epoch,
                         )?;
                     }
                 }
@@ -4334,6 +4473,8 @@ impl Engine {
                 }
                 #[cfg(feature = "counters")]
                 self.hsp_stats.observe_score_gate(iter_num_hits, total);
+                self.runs_high = self.runs_high.max(total);
+                self.runs_prev = total;
                 self.phases
                     .add("survivor block-sum round trip", t.elapsed());
                 // Round 87 (blocks): read the span at this existing sync —
@@ -4443,6 +4584,18 @@ impl Engine {
                         &mut self.pipeline_syncs,
                     )?;
                 }
+                // A byte per survivor for the emission's verdict.
+                if self.runs_mask != 0 {
+                    // SAFETY: as the reserves above.
+                    unsafe {
+                        reserve(
+                            &mut self.buf_repeat,
+                            &self.stream,
+                            total as usize,
+                            &mut self.pipeline_syncs,
+                        )?;
+                    }
+                }
                 let stage = self.stage();
                 if !bits_pass {
                     unsafe {
@@ -4465,8 +4618,46 @@ impl Engine {
                 // So are the sorted slots of a bucketed chunk whose survivors
                 // keep that order (round 116): each is its own id into the
                 // sorted anchors.
+                #[cfg(all(feature = "gate-sieve", feature = "ref-loc-buckets"))]
+                if bits_pass && (!bucket_pass || slot_order) && self.runs_mask != 0 {
+                    // SAFETY: as `emit_bits_plain` below; a set bit is a slot
+                    // of the anchors the count entered (the ones `find_hsps`
+                    // will read), the table holds `runs_mask + 1` entries and
+                    // `buf_repeat` a byte for each of the `total` survivors.
+                    unsafe {
+                        self.module.emit_bits_runs(
+                            &self.stream,
+                            LaunchConfig {
+                                grid_dim: (blocks, 1, 1),
+                                block_dim: (SCAN_BLOCK, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            &self.buf_flags_bits,
+                            &self.scr_surv_offsets,
+                            &mut self.buf_survivors,
+                            flag_words,
+                            iter_num_hits,
+                            if slot_order {
+                                self.buf_sorted_anchor.cu_deviceptr() as *const u64
+                            } else {
+                                self.buf_anchor.cu_deviceptr() as *const u64
+                            },
+                            self.buf_runs.cu_deviceptr() as *const u64,
+                            self.runs_mask,
+                            self.runs_epoch,
+                            &self.ref_seq,
+                            if rev {
+                                &self.query_rc_seq
+                            } else {
+                                &self.query_seq
+                            },
+                            &self.sub_mat,
+                            self.buf_repeat.cu_deviceptr() as *mut u8,
+                        )?;
+                    }
+                }
                 #[cfg(feature = "gate-sieve")]
-                if bits_pass && (!bucket_pass || slot_order) {
+                if bits_pass && (!bucket_pass || slot_order) && self.runs_mask == 0 {
                     // SAFETY: the block prefixes partition the `total` survivor
                     // slots, one per set bit.
                     unsafe {
@@ -4638,11 +4829,6 @@ impl Engine {
 
             #[cfg(feature = "counters")]
             self.hsp_stats.set_strand(rev);
-            let query = if rev {
-                &self.query_rc_seq
-            } else {
-                &self.query_seq
-            };
             #[cfg(all(feature = "dense-anchors", feature = "ref-loc-buckets"))]
             let anchor_ptr = if slot_order {
                 // The survivor ids are sorted slots.
@@ -4659,52 +4845,76 @@ impl Engine {
             #[cfg(not(feature = "dense-anchors"))]
             let survivor_ptr = core::ptr::null::<u32>();
             let stage = self.stage();
-            #[cfg(feature = "counters")]
-            let stats = &mut d_stats;
-            #[cfg(not(feature = "counters"))]
-            let stats = &mut self.scr_stats;
-            // SAFETY: one warp per work item; `hsp`/`done` are sized to the
-            // materializer count and the dense pointers cover every emitted ID.
-            unsafe {
-                self.module.find_hsps(
-                    &self.stream,
-                    LaunchConfig {
-                        // Round 126: one warp takes one survivor, so a batch's
-                        // few hundred need a few hundred warps, not the 65,536
-                        // of the full grid (a block past the survivors copies
-                        // the matrix, waits at the barrier and leaves). The
-                        // result of a survivor does not depend on the grid.
-                        grid_dim: (
-                            if tail_lean() {
-                                self.hsp_blocks
-                                    .min(materializer_hits.div_ceil(NUM_WARPS as u32).max(1))
-                            } else {
-                                self.hsp_blocks
-                            },
-                            1,
-                            1,
-                        ),
-                        block_dim: (HSP_THREADS, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    &self.ref_seq,
-                    query,
-                    self.ref_len,
-                    self.query_len,
-                    &self.sub_mat,
-                    self.noentropy,
-                    self.xdrop,
-                    self.hspthresh,
-                    materializer_hits,
-                    LOG4,
-                    anchor_ptr,
-                    survivor_ptr,
-                    &mut self.buf_hsp,
-                    &mut self.buf_done,
-                    stats,
-                )?;
+            // `HSPZ_DIAGONAL_RUNS=check`: the chunk is first extended whole, and its
+            // records kept for the comparison below.
+            let check_runs = self.diagonal_runs == DiagonalRuns::Check && self.runs_mask != 0;
+            let mut plain_records: Vec<SegmentPair> = Vec::new();
+            for pass in 0..1 + u32::from(check_runs) {
+                let repeats = u32::from(self.runs_mask != 0 && !(check_runs && pass == 0));
+                let query = if rev {
+                    &self.query_rc_seq
+                } else {
+                    &self.query_seq
+                };
+                #[cfg(feature = "counters")]
+                let stats = &mut d_stats;
+                #[cfg(not(feature = "counters"))]
+                let stats = &mut self.scr_stats;
+                // SAFETY: one warp per work item; `hsp`/`done` are sized to the
+                // materializer count and the dense pointers cover every emitted ID.
+                unsafe {
+                    self.module.find_hsps(
+                        &self.stream,
+                        LaunchConfig {
+                            // Round 126: one warp takes one survivor, so a batch's
+                            // few hundred need a few hundred warps, not the 65,536
+                            // of the full grid (a block past the survivors copies
+                            // the matrix, waits at the barrier and leaves). The
+                            // result of a survivor does not depend on the grid.
+                            grid_dim: (
+                                if tail_lean() {
+                                    self.hsp_blocks
+                                        .min(materializer_hits.div_ceil(NUM_WARPS as u32).max(1))
+                                } else {
+                                    self.hsp_blocks
+                                },
+                                1,
+                                1,
+                            ),
+                            block_dim: (HSP_THREADS, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        &self.ref_seq,
+                        query,
+                        self.ref_len,
+                        self.query_len,
+                        &self.sub_mat,
+                        self.noentropy,
+                        self.xdrop,
+                        self.hspthresh,
+                        materializer_hits,
+                        LOG4,
+                        anchor_ptr,
+                        survivor_ptr,
+                        self.buf_repeat.cu_deviceptr() as *const u8,
+                        repeats,
+                        &mut self.buf_hsp,
+                        &mut self.buf_done,
+                        stats,
+                    )?;
+                }
+                if check_runs && pass == 0 {
+                    plain_records =
+                        copy_prefix(&self.buf_hsp, &self.stream, materializer_hits as usize)?;
+                    self.absorb_sync()?;
+                }
             }
             self.end_stage(stage, "find_hsps")?;
+            if check_runs {
+                let runs = copy_prefix(&self.buf_hsp, &self.stream, materializer_hits as usize)?;
+                self.absorb_sync()?;
+                diagonal_check(&plain_records, &runs);
+            }
 
             // S0 survivor audit. Must run here: `buf_done` holds one 0/1
             // accepted flag per survivor slot only until the done-scan below
@@ -5859,6 +6069,28 @@ impl Engine {
         (self.n_buckets + 1).next_power_of_two().trailing_zeros()
     }
 
+    /// Whether a folded batch of this reference can be written in bucket order
+    /// where a plain one cannot: more than eight buckets (a reference bin of
+    /// more than eight windows), everything else as [`build_bucket_tables`]
+    /// asks. The words of four bits per bucket stop at eight; the folded table
+    /// has a row of edges for every k-mer ([`kernels::device::fold_fill`]) and
+    /// its two kernels read nothing else, for as many buckets as the ballot
+    /// allows. A batch of such a reference that is sent again with its plain
+    /// seeds takes the count and the scatter, as all of its batches did.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    fn fold_alone_orders_buckets(&self) -> bool {
+        self.n_buckets > 8
+            && self.hits_bucketed != HitsBucketed::Off
+            && self.bucket_planes
+            && self.paired.is_none()
+            && self.find_hits_groups == FindHitsGroups::On
+            && self.index_table.len() <= 1 << 24
+    }
+
     /// Round 122: builds the folded tables beside the plain ones
     /// ([`FoldRequest`]) and makes them the engine's: every k-mer's folded
     /// length (`fold_counts`), the scan, one pass that copies each variant's
@@ -5901,7 +6133,7 @@ impl Engine {
             )
         } else if self.census.is_some() {
             Some("the census counts by plain seed".to_string())
-        } else if self.buf_bucket_nibbles.is_empty() {
+        } else if self.buf_bucket_nibbles.is_empty() && !self.fold_alone_orders_buckets() {
             Some("the bucket order is not written from the seeds".to_string())
         } else if total > u64::from(u32::MAX) {
             Some(format!("{total} folded positions do not fit 32 bits"))
@@ -7419,6 +7651,139 @@ pub mod tail_totals {
     use std::sync::atomic::AtomicU64;
     pub static SMALL: AtomicU64 = AtomicU64::new(0);
     pub static SCANNED: AtomicU64 = AtomicU64::new(0);
+}
+
+/// A run of survivors on one diagonal is extended once.
+///
+/// Between close genomes every seed of an aligned stretch survives the gate
+/// and extends to the same HSP: 150 to 180 raw HSPs for each one kept, all of
+/// them made on the card, copied and thrown away by the host's dedup. A
+/// survivor whose neighbour one base back on its diagonal survived in the same
+/// chunk, with a base between them that scores above zero, gives that
+/// neighbour's record exactly (the reasoning is at
+/// `kernels::device::emit_bits_runs`); it is not extended and leaves the record
+/// of a rejected hit. The host's output is the same sequence: its dedup dropped
+/// those copies, each of which sorted next to the one it repeated.
+///
+/// No launch is added: the survivor count enters each survivor in a table by
+/// its anchor (`count_bits_keyed`), the emission asks the table for each
+/// survivor's neighbour and writes a byte per survivor (`emit_bits_runs`), and
+/// `find_hsps` skips the survivors whose byte is set.
+///
+/// It pays where chunks bring back many survivors and costs a little where
+/// they bring back few (the two kernels do more per launch: hg38 x mm39 was
+/// 0.5% slower with every chunk on it), and between distant genomes there is
+/// nothing to gain. So it is asked for: `run --diagonal-runs`
+/// ([`Engine::ask_diagonal_runs`]). A chunk then takes it when the engine's
+/// chunk before it had more survivors than the lean tail copies whole
+/// ([`SMALL_TAIL`]): chunks over an aligned stretch follow one another. Any
+/// choice of chunks gives the same output.
+///
+/// `HSPZ_DIAGONAL_RUNS` decides over the option: `auto` is what the option
+/// asks for, `1` takes the runs for every chunk and `0` for none; `check`
+/// takes them for every chunk, runs each chunk's extension both ways,
+/// compares what the host would keep, and counts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DiagonalRuns {
+    Off,
+    /// For a chunk that follows one with more than [`SMALL_TAIL`] survivors:
+    /// what `run --diagonal-runs` asks for.
+    Auto,
+    On,
+    Check,
+}
+
+fn diagonal_runs_request() -> Option<DiagonalRuns> {
+    static REQUEST: std::sync::OnceLock<Option<DiagonalRuns>> = std::sync::OnceLock::new();
+    *REQUEST.get_or_init(|| match std::env::var("HSPZ_DIAGONAL_RUNS").as_deref() {
+        Err(_) => None,
+        Ok("auto") => Some(DiagonalRuns::Auto),
+        Ok("1") => Some(DiagonalRuns::On),
+        Ok("0") => Some(DiagonalRuns::Off),
+        Ok("check") => Some(DiagonalRuns::Check),
+        Ok(other) => {
+            eprintln!("warning: HSPZ_DIAGONAL_RUNS={other:?} is not auto, 0, 1 or check; ignored");
+            None
+        }
+    })
+}
+
+/// The table of a chunk's survivors has at most this many entries
+/// (`2^22`: 32 MiB). It is sized before a chunk's survivors are counted: 2^20
+/// entries, or the most survivors a chunk of the engine has had so far times
+/// [`diagonal_table_factor`] rounded up to a power of two, and it only grows.
+/// An entry holds one survivor, so two that land on one entry leave one of
+/// them unfindable and its neighbour extended: the fuller the table, the fewer
+/// runs are taken once. `HSPZ_DIAGONAL_TABLE_BITS` (12 to 27) moves the limit.
+#[cfg_attr(not(feature = "gate-sieve"), allow(dead_code))]
+fn diagonal_table_bits() -> u32 {
+    static REQUEST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *REQUEST.get_or_init(|| {
+        std::env::var("HSPZ_DIAGONAL_TABLE_BITS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map_or(22, |b| b.clamp(12, 27))
+    })
+}
+
+/// Entries per survivor before rounding up: 16, or `HSPZ_DIAGONAL_TABLE_FACTOR`
+/// (1 to 64).
+#[cfg_attr(not(feature = "gate-sieve"), allow(dead_code))]
+fn diagonal_table_factor() -> usize {
+    static REQUEST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *REQUEST.get_or_init(|| {
+        std::env::var("HSPZ_DIAGONAL_TABLE_FACTOR")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(16, |f| f.clamp(1, 64))
+    })
+}
+
+/// `HSPZ_DIAGONAL_RUNS=check`: chunks compared, their survivors,
+/// the accepted records that were not made, and the chunks whose kept HSPs
+/// differed (which must stay 0).
+pub mod diagonal_totals {
+    use std::sync::atomic::AtomicU64;
+    pub static CHUNKS: AtomicU64 = AtomicU64::new(0);
+    pub static SURVIVORS: AtomicU64 = AtomicU64::new(0);
+    pub static ACCEPTED: AtomicU64 = AtomicU64::new(0);
+    pub static NOT_MADE: AtomicU64 = AtomicU64::new(0);
+    pub static DIFFERENT: AtomicU64 = AtomicU64::new(0);
+}
+
+/// `HSPZ_DIAGONAL_RUNS=check`: one chunk's records with every
+/// survivor extended (`plain`) and with the runs taken once (`runs`), slot by
+/// slot. A slot of `runs` is `plain`'s record or a rejected one, and what the
+/// host keeps of the two must be the same sequence.
+fn diagonal_check(plain: &[SegmentPair], runs: &[SegmentPair]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let same = |a: &SegmentPair, b: &SegmentPair| {
+        (a.ref_start, a.query_start, a.len, a.score) == (b.ref_start, b.query_start, b.len, b.score)
+    };
+    let mut bad = plain.len() != runs.len();
+    let mut not_made = 0u64;
+    for (p, r) in plain.iter().zip(runs) {
+        if r.score > 0 {
+            bad |= !same(p, r);
+        } else if p.score > 0 {
+            not_made += 1;
+        }
+    }
+    let kept = |records: &[SegmentPair]| {
+        let mut v: Vec<SegmentPair> = records.iter().filter(|h| h.score > 0).copied().collect();
+        crate::hsp::dedup_and_order(&mut v, None);
+        v
+    };
+    let (a, b) = (kept(plain), kept(runs));
+    bad |= a.len() != b.len() || a.iter().zip(&b).any(|(x, y)| !same(x, y));
+    diagonal_totals::CHUNKS.fetch_add(1, Relaxed);
+    diagonal_totals::SURVIVORS.fetch_add(plain.len() as u64, Relaxed);
+    diagonal_totals::ACCEPTED
+        .fetch_add(plain.iter().filter(|h| h.score > 0).count() as u64, Relaxed);
+    diagonal_totals::NOT_MADE.fetch_add(not_made, Relaxed);
+    if bad {
+        diagonal_totals::DIFFERENT.fetch_add(1, Relaxed);
+    }
 }
 
 /// Round 122: how many folded seeds a warp of the bucketed group kernels
