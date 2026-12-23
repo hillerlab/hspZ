@@ -36,6 +36,77 @@
 
 All notable changes to `hspZ` are documented here, newest first.
 
+## [0.2.0] — 2026-12-23
+
+One new way to find the seed hits, which a `run` uses by itself, and two refusals where a run could have
+gone wrong unseen. Every byte of the output is the same as with 0.1.3, with the join and without it.
+hg38 × mm39 from FASTA on one A100 takes 113 s instead of 322 s.
+
+**The seed hits are found by joining the two sequences' seed lists** (new, on by default; `--no-join` turns
+it off). Until now every query position's seed words were looked up in the reference's table, and every hit
+read the reference at a place of its own before the score gate could refuse it. Between distant genomes the
+gate refuses nearly all of them. The query strand now gets a table too: all hits of one seed word are one
+list of reference entries against one list of query entries, and every entry carries 128 bases of its
+surroundings beside it, two bits a base. One read of a reference entry serves 32 query entries whose bases
+wait in registers. Population counts over those bases give an upper bound on what the hit's ungapped
+extension can score on either side, and a proof that the X-drop walk has ended inside the stored bases. A
+hit whose two bounds together stay below `--hspthresh` cannot pass the score gate and is dropped; what this
+first test leaves undecided is asked once more from the same bases with finer classes; every other hit goes
+to the gate and the extension it went to before. The bound is never below the exact score, because every
+pair of bases gets a class score no smaller than its own, and a chunk ends where it ended without the join
+(one whose hits reach `--max-hits` is done without it). So the segment files are the same files.
+
+One A100 80GB, 48 threads on the card's own socket, without `--time`, 0.1.3 and this version interleaved in
+one job, the same bytes in every run of a pair:
+
+| pair and options | 0.1.3 | 0.2.0 | |
+| --- | ---: | ---: | --- |
+| hg38 × mm39, none | 322.1, 322.5 s | **113.3, 112.4 s** | 2.9 times faster |
+| hs1 × HLpanTro7 with the repeat mask for primates, `--hspthresh 4500 -D` | 452.4 s | **184.9, 183.9 s** | 2.5 times faster |
+| the same without that mask, 87,470,206 HSPs | 502.4 s | **219.4, 218.6 s** | 2.3 times faster |
+| hg38 × mm39, `--seed 14of22` | 136.5 s (`--no-join`) | **64.4 s** | 2.1 times faster |
+
+**When a run uses it.** With no join option, wherever the join's proof holds and its tables fit the device.
+Where they do not, the run prints one line on standard error (`hspz lossless join: not used in this run
+(...)`, or `... not used for the reference block N (...)`) and takes the path without the join, for the
+whole run or for that block: the same files, slower. That is a run with `--index`, `--paired`, `--cpu-only`,
+`--hit-stats` or `--dump-raw`, a seed of more than 32 bases or 15 care positions, an `--xdrop` outside 0 to
+1,048,576, an `--hspthresh` outside 0 to 1,073,741,824, `--ambiguous` scores above zero, a scoring matrix
+the class bound cannot cover, or a reference block of more than 4,293,918,720 bases; and a block whose
+tables do not fit beside the join's own buffers and room for `--max-hits` hits, in 1, 2, 4, 8 or 16 windows
+of seed words. `--join` requires the join: each of these cases stops such a run and says why.
+
+**What it costs is device memory**: 32 bytes of stored bases for every seed position of a reference block,
+beside the block's tables. hg38 × mm39's peak goes from 14.6 to 20.8 GiB, the masked close pair's from 16.0 to 25.3 GiB. On a card with less room the run takes the reference's bases in
+several windows, or a block without the join. An L4 (24 GB) takes 275.2 s for hg38 × mm39 instead of 1,115.2 s with `--no-join`, at a peak of 16.5 GiB.
+
+**Three options go with `--join`** and decide what is on a card at once, never the bytes. `--join-merge
+BASES` joins consecutive reference blocks of up to that many bases, so that a word's hits are one list and
+not one per block. `--join-windows W` holds the stored bases for one of `W` windows of seed words at a time.
+`--join-deal query`, with several cards and merged blocks, gives every worker the whole reference and a share
+of the query's chunks.
+
+**A build for cards that multiply bit matrices** (feature `join-matrix-native`, PTX 7.1 for `sm_80` and
+later; chosen at run time with `HSPZ_JOIN_PROOF=matrix`) takes the counts of 128 pairs of entries at once.
+It answers the same question, so it never changes an output. The default build does not hold it and runs
+wherever 0.1.3 ran: its 45 kernels of 0.1.3 are the same bytes, and 11 are new.
+
+**Two refusals** (corrections; each is a run that 0.1.3 let go on). A batch whose hits in one block of 256
+seeds pass 2^32 − 1 is refused by name: the count is kept in 32 bits, and 0.1.3 let it wrap and went on with
+a wrong total. `--diagonal-runs` with a threshold below 0 is refused where its table would be used: that a
+survivor's record is its neighbour's is proven for a threshold of 0 or more.
+
+**A FASTA can be read on the run's threads** (`HSPZ_HOST_PARALLEL=1`, off unless set): a plain FASTA is read
+and prepared on up to 16 of them, and a joined strand's HSPs are dealt to their chunks beside the device's
+next work. The records are the same either way.
+
+**The crate is a library** with the binary on top: `hspz_gpu` exports `run_cli_from`, `cli_main` and
+`Fallible`. Nothing else of the engine is public.
+
+Checked: 347 unit tests (231 in 0.1.3), 354 with the feature `join-matrix`. With the tests that need a device, on a local 4 GB AMD card through ZLUDA: 367 passed; 9 that need other inputs or run for long were left out. The sieve identity suite on an A100 with 0.1.3's binary as the control: 114 arms, every arm byte-identical, one of them the run that chooses the join by itself. The container's two fixtures (57 and 3 HSPs) give the digests its smoke test pins, with no option and with `--no-join`. Two small pairs against 0.1.3's binary on that card, seven runs each: with no option, `--no-join`, `--join`, merged blocks in 2 and in 8 windows, the join refused for its memory, and a check of the path without the join. The same files in every run. The 45 kernels of 0.1.3 are byte for byte the same in the default build's module.
+
+Not measured: More than one card with this version. Close pairs other than human and chimpanzee. The speed on a card with less than 24 GB. A 4 GB card was used for the output only. The `join-matrix-native` build at this version: it compiles and its host tests pass. The container itself.
+
 ## [0.1.3] — 2026-11-25
 
 Three exact speed-ups that are on by default, one that is asked for, and one correction. Every byte of the
