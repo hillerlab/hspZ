@@ -21,93 +21,12 @@
 //!   * `.segments` coordinates are 1-based, chromosome-relative, inclusive at
 //!     both ends (`segment_printer.cpp`).
 
+use flate2::read::MultiGzDecoder;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-/// Sequence separator KegAlign inserts between records (`E_NT` on the device).
-pub const SEP: u8 = b'&';
-
-// Device alphabet (`parameters.h`). The substitution matrix is NUC x NUC.
-// `A_NT`..`T_NT` are the four bases, `L_NT` soft-masked `acgt`, `N_NT` Ns,
-// `X_NT` any other IUPAC code, `E_NT` the record separator, and `NUC` / `NUC2`
-// the alphabet size and its square (the matrix dimension).
-pub const A_NT: u8 = 0;
-pub const C_NT: u8 = 1;
-pub const G_NT: u8 = 2;
-pub const T_NT: u8 = 3;
-pub const L_NT: u8 = 4; // soft-masked acgt
-pub const N_NT: u8 = 5;
-pub const X_NT: u8 = 6; // any other IUPAC code
-pub const E_NT: u8 = 7; // sequence separator
-pub const NUC: usize = 8;
-pub const NUC2: usize = NUC * NUC;
-
-/// `ntcoding.cpp: NtChar2Int` — the *seeding* alphabet. Only uppercase ACGT is
-/// codeable; everything else (including soft-masked acgt) reads as `N_NT` and
-/// invalidates the k-mer.
-pub fn nt_char_to_int(nt: u8) -> u8 {
-    match nt {
-        b'A' => A_NT,
-        b'C' => C_NT,
-        b'G' => G_NT,
-        b'T' => T_NT,
-        _ => N_NT,
-    }
-}
-
-/// `seed_filter_interface.cu: compress_string` — the *scoring* alphabet, which
-/// unlike the seeding one distinguishes soft-masked bases and separators.
-///
-/// # Example
-/// ```
-/// assert_eq!(encode(b"Acgt&"), vec![0, 4, 4, 4, 7]);
-/// ```
-pub fn encode(seq: &[u8]) -> Vec<u8> {
-    seq.iter()
-        .map(|&ch| match ch {
-            b'A' => A_NT,
-            b'C' => C_NT,
-            b'G' => G_NT,
-            b'T' => T_NT,
-            b'a' | b'c' | b'g' | b't' => L_NT,
-            b'n' | b'N' => N_NT,
-            SEP => E_NT,
-            _ => X_NT,
-        })
-        .collect()
-}
-
-/// `ntcoding.cpp: rev_comp` — 128-entry ASCII complement table, IUPAC aware.
-/// Anything outside the table (or >127) becomes `N`, matching `RevComp()`.
-const REV_COMP: &[u8; 128] = b"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN\
-NNNNNN&NNNNNNNNNNNNNNNNNNNNNNNNN\
-NTVGHNNCDNNMNKNNNNYSAABWNRNNNNNN\
-NtvghnncdnnmnknnnnysaabwnrnNNNNN";
-
-#[derive(Debug, Clone)]
-pub struct Chr {
-    pub name: String,
-    /// Offset of the first base within the owning buffer.
-    pub start: usize,
-    pub len: u32,
-}
-
-/// One FASTA file loaded into KegAlign's packed representation.
-pub struct Genome {
-    /// Records joined by `SEP`, including the trailing separator.
-    pub buf: Vec<u8>,
-    pub chrs: Vec<Chr>,
-    /// Bytes of `buf` that make up block 0 — i.e. `buf.len()` minus the
-    /// trailing separator.
-    pub block_len: usize,
-    /// Which reader produced this, for the input report.
-    pub format: Format,
-    /// On-disk size of the source file, so input throughput is reportable.
-    pub bytes_read: u64,
-}
 
 /// Which reader a path needs.
 ///
@@ -116,8 +35,11 @@ pub struct Genome {
 /// improves error messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
+    /// Plain text.
     Fasta,
+    /// Text compressed with `gzip` or `bgzip`.
     FastaGz,
+    /// UCSC's 2bit, version 0 or 1.
     TwoBit,
 }
 
@@ -125,24 +47,27 @@ impl Format {
     /// `2bit` magic is `0x1A412743` in the file's own byte order; gzip is
     /// `1f 8b`; anything else is treated as plain FASTA.
     pub fn detect(path: &Path) -> Result<Self, String> {
-        let mut head = [0u8; 4];
-        let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let n = f
-            .read(&mut head)
+        let mut head = Vec::with_capacity(4);
+        File::open(path)
+            .and_then(|f| f.take(4).read_to_end(&mut head))
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        if n >= 4 {
-            let be = u32::from_be_bytes(head);
-            let le = u32::from_le_bytes(head);
-            if be == 0x1A41_2743 || le == 0x1A41_2743 {
-                return Ok(Format::TwoBit);
-            }
-        }
-        if n >= 2 && head[..2] == [0x1f, 0x8b] {
-            return Ok(Format::FastaGz);
-        }
-        Ok(Format::Fasta)
+        Ok(Self::of(&head))
     }
 
+    /// The same from a file's first bytes; four are enough.
+    pub fn of(head: &[u8]) -> Self {
+        if head.starts_with(&[0x43, 0x27, 0x41, 0x1A])
+            || head.starts_with(&[0x1A, 0x41, 0x27, 0x43])
+        {
+            Format::TwoBit
+        } else if head.starts_with(&[0x1f, 0x8b]) {
+            Format::FastaGz
+        } else {
+            Format::Fasta
+        }
+    }
+
+    /// Its name in reports.
     pub fn label(self) -> &'static str {
         match self {
             Format::Fasta => "fasta",
@@ -152,18 +77,20 @@ impl Format {
     }
 }
 
-/// Threads a 2bit read may use: the run's `--threads` once
-/// [`set_reader_threads`] has been called, the machine's otherwise.
+/// Threads a 2bit file is read by, and a plain FASTA file is read by only
+/// when `HSPZ_HOST_PARALLEL=1` (off by default; a plain FASTA is otherwise
+/// read on one thread): the run's `--threads` once [`set_reader_threads`]
+/// has been called, the machine's otherwise.
 static READER_THREADS: AtomicUsize = AtomicUsize::new(0);
 
-/// Sets the thread count of later 2bit reads (`0` = the machine's).
+/// Sets the thread count of later reads (`0` = the machine's).
 pub fn set_reader_threads(threads: usize) {
     READER_THREADS.store(threads, Ordering::Relaxed);
 }
 
 /// Never more than 16: the decode is bound by memory, and a run reads its two
 /// inputs at once.
-fn reader_threads() -> usize {
+pub fn reader_threads() -> usize {
     let n = match READER_THREADS.load(Ordering::Relaxed) {
         0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
         n => n,
@@ -172,7 +99,7 @@ fn reader_threads() -> usize {
 }
 
 /// Bases per decode task: 1 MiB of packed input, 4 MiB of output.
-const TWO_BIT_CHUNK: usize = 1 << 22;
+pub const TWO_BIT_CHUNK: usize = 1 << 22;
 
 /// The four bases of every packed byte: two bits per base, the first base in
 /// the top bits, `T C A G` for 0 to 3 (UCSC `twoBit.c`).
@@ -283,13 +210,13 @@ impl TwoBitRecord<'_> {
     }
 }
 
-/// Parses a whole 2bit file held in memory and decodes its sequences on
-/// `threads` threads, in the order of the file's index.
+/// The sequences of a 2bit file held in memory, in the order of its index, not
+/// yet decoded.
 ///
 /// Versions 0 and 1 (64-bit offsets in the index, what `faToTwoBit -long`
 /// writes for a file over 4 GiB) in either byte order. A sequence is read
 /// through its own index entry, so two entries of one name stay two records.
-fn parse_2bit(data: &[u8], threads: usize) -> Result<Vec<(String, Vec<u8>)>, String> {
+fn index(data: &[u8]) -> Result<Vec<TwoBitRecord<'_>>, String> {
     let truncated = |what: &str| format!("truncated 2bit file ({what})");
     let bytes = |at: usize, len: usize, what: &str| -> Result<&[u8], String> {
         at.checked_add(len)
@@ -371,7 +298,13 @@ fn parse_2bit(data: &[u8], threads: usize) -> Result<Vec<(String, Vec<u8>)>, Str
             dna,
         });
     }
+    Ok(records)
+}
 
+/// Parses a whole 2bit file held in memory and decodes its sequences on
+/// `threads` threads, in the order of the file's index.
+pub fn parse_2bit(data: &[u8], threads: usize) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let records = index(data)?;
     // Decode: every sequence in pieces of `TWO_BIT_CHUNK` bases, the pieces
     // in batches of about that size (an assembly of a million scaffolds is
     // not a million trips to the queue), the batches taken by the threads as
@@ -423,7 +356,25 @@ fn parse_2bit(data: &[u8], threads: usize) -> Result<Vec<(String, Vec<u8>)>, Str
 /// on the same number ([`parse_2bit`]). The `twobit` crate this replaced in
 /// 0.1.3 decoded a byte at a time through a buffered reader on one thread,
 /// and its time grew with the square of the number of sequences.
-fn read_2bit(path: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+pub fn read_2bit(path: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let data = read_whole(path)?;
+    parse_2bit(&data, reader_threads()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The text of a FASTA file, decompressed if it needs to be.
+pub fn open_text(path: &Path) -> Result<Box<dyn Read>, String> {
+    let gz = Format::detect(path)? == Format::FastaGz;
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(if gz {
+        // A bgzip file is many gzip members.
+        Box::new(MultiGzDecoder::new(file))
+    } else {
+        Box::new(file)
+    })
+}
+
+/// A file's bytes, read on several threads.
+fn read_whole(path: &Path) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::FileExt;
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let file = File::open(path).map_err(err)?;
@@ -446,7 +397,96 @@ fn read_2bit(path: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
             .try_for_each(|r| r.join().expect("2bit reader thread"))
     })
     .map_err(err)?;
-    parse_2bit(&data, threads).map_err(|e| format!("{}: {e}", path.display()))
+    Ok(data)
+}
+
+/// Sequence separator KegAlign inserts between records (`E_NT` on the device).
+pub const SEP: u8 = b'&';
+
+// Device alphabet (`parameters.h`). The substitution matrix is NUC x NUC.
+// `A_NT`..`T_NT` are the four bases, `L_NT` soft-masked `acgt`, `N_NT` Ns,
+// `X_NT` any other IUPAC code, `E_NT` the record separator, and `NUC` / `NUC2`
+// the alphabet size and its square (the matrix dimension).
+pub const A_NT: u8 = 0;
+pub const C_NT: u8 = 1;
+pub const G_NT: u8 = 2;
+pub const T_NT: u8 = 3;
+pub const L_NT: u8 = 4; // soft-masked acgt
+pub const N_NT: u8 = 5;
+pub const X_NT: u8 = 6; // any other IUPAC code
+pub const E_NT: u8 = 7; // sequence separator
+pub const NUC: usize = 8;
+pub const NUC2: usize = NUC * NUC;
+
+/// `ntcoding.cpp: NtChar2Int` — the *seeding* alphabet. Only uppercase ACGT is
+/// codeable; everything else (including soft-masked acgt) reads as `N_NT` and
+/// invalidates the k-mer.
+pub fn nt_char_to_int(nt: u8) -> u8 {
+    match nt {
+        b'A' => A_NT,
+        b'C' => C_NT,
+        b'G' => G_NT,
+        b'T' => T_NT,
+        _ => N_NT,
+    }
+}
+
+/// `seed_filter_interface.cu: compress_string` — the *scoring* alphabet, which
+/// unlike the seeding one distinguishes soft-masked bases and separators.
+///
+/// # Example
+/// (The item is private to the crate, so this is not run as a doctest.)
+/// ```ignore
+/// assert_eq!(encode(b"Acgt&"), vec![0, 4, 4, 4, 7]);
+/// ```
+pub fn encode(seq: &[u8]) -> Vec<u8> {
+    seq.iter()
+        .map(|&ch| match ch {
+            b'A' => A_NT,
+            b'C' => C_NT,
+            b'G' => G_NT,
+            b'T' => T_NT,
+            b'a' | b'c' | b'g' | b't' => L_NT,
+            b'n' | b'N' => N_NT,
+            SEP => E_NT,
+            _ => X_NT,
+        })
+        .collect()
+}
+
+/// `ntcoding.cpp: rev_comp` — 128-entry ASCII complement table, IUPAC aware.
+/// Anything outside the table (or >127) becomes `N`, matching `RevComp()`.
+const REV_COMP: &[u8; 128] = b"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN\
+NNNNNN&NNNNNNNNNNNNNNNNNNNNNNNNN\
+NTVGHNNCDNNMNKNNNNYSAABWNRNNNNNN\
+NtvghnncdnnmnknnnnysaabwnrnNNNNN";
+
+/// The complement of one raw byte, exactly as [`reverse_complement`]
+/// applies it to each byte: the `REV_COMP` table below 128, `N` above.
+pub(crate) fn complement_byte(c: u8) -> u8 {
+    if c < 128 { REV_COMP[c as usize] } else { b'N' }
+}
+
+#[derive(Debug, Clone)]
+pub struct Chr {
+    pub name: String,
+    /// Offset of the first base within the owning buffer.
+    pub start: usize,
+    pub len: u32,
+}
+
+/// One FASTA file loaded into KegAlign's packed representation.
+pub struct Genome {
+    /// Records joined by `SEP`, including the trailing separator.
+    pub buf: Vec<u8>,
+    pub chrs: Vec<Chr>,
+    /// Bytes of `buf` that make up block 0 — i.e. `buf.len()` minus the
+    /// trailing separator.
+    pub block_len: usize,
+    /// Which reader produced this, for the input report.
+    pub format: Format,
+    /// On-disk size of the source file, so input throughput is reportable.
+    pub bytes_read: u64,
 }
 
 /// Packs records into the single buffer the engine consumes: bases joined by
@@ -487,12 +527,7 @@ pub fn pack<'a>(
 /// be the identical algorithm, not a second one that agrees today.
 pub fn reverse_complement(buf: &[u8], chrs: &[Chr], block_len: usize) -> (Vec<u8>, Vec<Chr>) {
     let n = block_len;
-    let rc: Vec<u8> = (0..n)
-        .map(|i| {
-            let c = buf[n - 1 - i];
-            if c < 128 { REV_COMP[c as usize] } else { b'N' }
-        })
-        .collect();
+    let rc: Vec<u8> = (0..n).map(|i| complement_byte(buf[n - 1 - i])).collect();
     let rc_chrs = chrs
         .iter()
         .rev()
@@ -622,20 +657,13 @@ pub fn intervals(block_len: usize, seed_size: usize, interval_size: u32) -> Vec<
 /// mmap specialization (candidate D) cannot be earned here — this is candidate
 /// E, which is strictly *less* code than what it replaces.
 fn read_fasta(path: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if crate::run::host_parallel()
+        && let Some(records) = crate::fasta::read_fasta(path, reader_threads())?
+    {
+        return Ok(records);
+    }
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
-    let file = File::open(path).map_err(err)?;
-    let mut magic = [0u8; 2];
-    let mut probe = BufReader::new(file);
-    let is_gz = match probe.read_exact(&mut magic) {
-        Ok(()) => magic == [0x1f, 0x8b],
-        Err(_) => false,
-    };
-    let file = File::open(path).map_err(err)?;
-    let mut reader: Box<dyn Read> = if is_gz {
-        Box::new(flate2::read::MultiGzDecoder::new(file))
-    } else {
-        Box::new(file)
-    };
+    let mut reader = open_text(path)?;
 
     let mut records: Vec<(String, Vec<u8>)> = Vec::new();
     let mut chunk = vec![0u8; 1 << 20];
@@ -710,6 +738,33 @@ mod tests {
         );
         assert_eq!(REV_COMP[b'a' as usize], b't', "soft-masking is preserved");
         assert_eq!(REV_COMP[b'N' as usize], b'N');
+    }
+
+    /// The join's proof counts the query's other symbols (class `X`) on
+    /// the forward strand only. That count bounds the reverse
+    /// strand's as well, because no byte of another class has a complement
+    /// of class `X`; a byte of class `X` may lose it (`U` becomes `A`).
+    #[test]
+    fn no_byte_gains_class_x_under_the_complement() {
+        let mut loses = 0;
+        for byte in 0..=u8::MAX {
+            let (here, there) = (encode(&[byte])[0], encode(&[complement_byte(byte)])[0]);
+            if here != X_NT {
+                assert_ne!(there, X_NT, "{byte}");
+            } else if there != X_NT {
+                loses += 1;
+            }
+        }
+        assert!(loses > 0, "the case the scan must handle exists");
+    }
+
+    /// A one-byte block gives exactly `complement_byte`.
+    #[test]
+    fn complement_byte_matches_reverse_complement_on_one_byte() {
+        for byte in 0..=u8::MAX {
+            let (rc, _) = reverse_complement(&[byte], &[], 1);
+            assert_eq!(rc, [complement_byte(byte)], "{byte}");
+        }
     }
 
     #[test]

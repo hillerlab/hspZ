@@ -94,9 +94,54 @@ warning.
 | `HSPZ_QUERY_PACK_CACHE=1\|0` | `1` | Keeps every packed query bin to the end of the run (0.1.2), so a bin is packed once instead of once per reference visit. On only with `HSPZ_QUERY_PACK_AHEAD` and where the host budget has room for all of the run's query bins at once beside everything else it counts (hg38 × mm39 on one A100: packing 5.3 → 0.8 s of host time, 327.0 → 322.5 s without `--time`, peak RSS 11.5 → 20.0 GB). `0`: each unit packs its bin, as in 0.1.1. |
 | `HSPZ_LEAN_BATCHES=1\|0` | `1` | Where the host does its work between two batches (0.1.1). `1`: the next seed batch's upload is issued, and the previous batch's HSPs are sorted and deduplicated, inside the current batch while its kernels are queued (hg38 × mm39 on one A100: 381.8 → 376.5 s without `--time`). `0`: between batches, as in 0.1.0. The output is the same; `--dump-raw` keeps the sort inside its batch. |
 | `HSPZ_SETTLE_THREAD=1\|0` | `1` | Where a batch's HSPs are sorted and deduplicated (0.1.3). `1`: on a thread of the pass's own, in the order the batches ran, one `MAX_HITS` chunk at a time; a chunk of 262,144 HSPs or more is sorted on the worker's threads. The batch loop never waits for a sort unless two batches are already waiting. It matters where batches bring back many HSPs (hs1 × the T2T chimpanzee on one A100, `--hspthresh 4500 -D`: 479.5 → 456.8 s without `--time`, the card busy 91.0% of the run instead of 86.5%) and not where they bring back few (hg38 × mm39: 322.2 → 322.0 s). `0`: on the batch loop's thread under the next batch's score gate, as in 0.1.1. The output is the same. `--dump-raw` and `HSPZ_LEAN_BATCHES=0` keep the sort inside its batch. |
-| `HSPZ_DIAGONAL_RUNS=auto\|1\|0\|check` | unset | Decides over `run --diagonal-runs` (0.1.3), which extends a run of score-gate survivors on one diagonal once: a survivor whose neighbour one base back on its diagonal also survived in the same chunk, with a base between the two that scores above zero, would give that neighbour's HSP and is not extended. The count enters the survivors in a table on the card (8 to 32 MiB per worker), the emission asks it for each survivor's neighbour and proves the answer, and `find_hsps` skips the marked ones. Unset: the option decides (off without it). `auto`: what the option asks for, a chunk takes the path when the chunk before it had more than 4,096 survivors (hs1 × the T2T chimpanzee on one A100, `--hspthresh 4500 -D`: 454.5 → 445.2 s without `--time`, 2.0 billion accepted records become 538 million). `1`: every chunk (hg38 × mm39 was 0.5% slower that way). `0`: none, every survivor is extended. `check`: every chunk, extended both ways, and what the host would keep of the two compared (`diagonal runs check:` in the report). The output is the same in every case; with the path taken `#raw HSPs` counts the records made, which is fewer between close genomes and follows the chunking. `--dump-raw`, `--hit-stats` and `--paired` extend every survivor. `HSPZ_DIAGONAL_TABLE_BITS=<12..27>` (22) caps the table's entries. |
+| `HSPZ_DIAGONAL_RUNS=auto\|1\|0\|check` | unset | Decides over `run --diagonal-runs` (0.1.3), which extends a run of score-gate survivors on one diagonal once: a survivor whose neighbour one base back on its diagonal also survived in the same chunk, with a base between the two that scores above zero, would give that neighbour's HSP and is not extended. The count enters the survivors in a table on the card (8 to 32 MiB per worker), the emission asks it for each survivor's neighbour and proves the answer, and `find_hsps` skips the marked ones. Unset: the option decides (off without it). `auto`: what the option asks for, a chunk takes the path when the chunk before it had more than 4,096 survivors (hs1 × the T2T chimpanzee on one A100, `--hspthresh 4500 -D`: 454.5 → 445.2 s without `--time`, 2.0 billion accepted records become 538 million). `1`: every chunk (hg38 × mm39 was 0.5% slower that way). `0`: none, every survivor is extended. `check`: every chunk, extended both ways, and what the host would keep of the two compared (`diagonal runs check:` in the report). The output is the same in every case, which is proven for a threshold of 0 or more: with `--hspthresh` below 0 a run that would use the table is refused by name (0.2.0); with the path taken `#raw HSPs` counts the records made, which is fewer between close genomes and follows the chunking. `--dump-raw`, `--hit-stats` and `--paired` extend every survivor. `HSPZ_DIAGONAL_TABLE_BITS=<12..27>` (22) caps the table's entries. |
 | `HSPZ_TAIL=1\|0` | `1` | How a chunk's accepted HSPs are gathered (0.1.2). `1`: the extension is launched with one warp per survivor, up to its usual grid, and a chunk of at most 4,096 survivors has the survivors' records copied to the host, which keeps those with a positive score in their order, instead of scanning the finished flags, adding block offsets and compacting on the device (hg38 × mm39: 136,908 of 148,430 chunks; on one A100 325.0 → 322.2 s without `--time`). With `--hspthresh` below 2 every chunk takes the device path. `0`: as in 0.1.1. The output is the same. |
 | `HSPZ_HOST_TRACE=1` | unset | Prints one `host trace:` line at the end of a run (0.1.1): the number of batch calls, the time the host spent inside them, and how much of it was waiting for the card, host work while kernels were queued, and host work with nothing queued, summed over the workers. It works without `--time`, whose own events are host work between kernels (6% of a one-card genome). A diagnostic. |
+| `HSPZ_HOST_PARALLEL=1\|0` | `0` | Host work beside the device. `1`: plain FASTA inputs are read and prepared on the run's threads (`--threads`, at most 16 reader threads), and a joined strand's HSPs are dealt to their chunks on the settling thread beside the device's next work. `0`, and unset (the default): off — a plain FASTA is read on one thread. Any other value warns and uses `0`. The records are the same either way. |
+| `HSPZ_JOIN_PROOF=two\|matrix\|matrix-soft` | `two` | How the lossless join tests a hit. Unset, empty and `two` take the default two-step test. `matrix` is accepted only in a build with the `join-matrix-native` feature, and `matrix-soft` only in a build with `join-matrix`; both take the matrix-product test instead of the first step, the soft one without a card's own matrix instructions, slowly, for tests on a device that lacks them. Any other value is refused by name. Every way keeps every hit that may pass the score gate, so the segment files are the same. |
+| `HSPZ_JOIN_ENTRIES=<n>`, `HSPZ_JOIN_GATHERED=<n>`, `HSPZ_JOIN_ROOM=<n>`, `HSPZ_JOIN_RUNS=0`, `HSPZ_JOIN_SLICE=<n>`, `HSPZ_JOIN_WINDOW_WORDS=<n>`, `HSPZ_JOIN_GATE_ORDER=grid\|list`, `HSPZ_CONTEXT_DIGEST=1` | unset | Test knobs for the join: sizes and order, for tests of what happens past them. `ENTRIES` (at least 1) caps the entries in one part of a strand's query table; `GATHERED` (at least 1, refused above 67,108,864) caps the anchors gathered before they are extended; `ROOM` (at least 32) caps the anchors one launch may write; `RUNS=0` turns the join's table of diagonal runs off, so every gathered anchor is extended (any other number leaves it on); `SLICE` (at least 1) is the rounds in one slice of a launch; `WINDOW_WORDS` (at least 1, with `--join-windows`) cuts a window of at most that many words with entries behind every cut; `GATE_ORDER` takes `grid` (the default, and what unset, empty and any other value — with a warning — use) or `list`, one run of neighbouring hits per block; `CONTEXT_DIGEST=1` (only `1` counts) copies every surviving anchor to the host and adds `digest=` to the join's report line. They do not change the segment files. |
+
+## The lossless join (0.2.0)
+
+A `run` finds the seed hits by joining the two sequences' seed lists and drops, before a sequence is read,
+every hit that provably fails the score gate. The segment files are those of a run without the join; the
+[exactness page](../exactness/) says why and lists where the join does not apply. It pays where the score
+gate refuses nearly all hits, which is what distant genomes do. The changelog of 0.2.0 has the times and
+the card's peaks.
+
+| | what a run does |
+| --- | --- |
+| no join option | uses the join wherever its proof holds and its tables fit the device. Where they do not, it prints one line on standard error (`hspz lossless join: not used in this run ...`, or `... not used for the reference block N ...`) and takes the path without the join, for the whole run or for that block: the same files, slower |
+| `--join` | requires the join: a run that cannot use it stops and says why |
+| `--no-join` | never uses the join |
+
+What the join costs is device memory: 32 bytes of stored bases for every seed position of a reference
+block, beside the block's tables and the join's own buffers. Those buffers grow with the seed's care
+positions (0.25 GiB at 12, 4 GiB at 14) and with the query block (up to 0.5 GiB more). A run with no join
+option takes every reference block by itself and holds the stored bases for one of 1, 2, 4, 8 or 16
+windows of seed words at a time: the first of these counts whose tables leave room for `--max-hits` hits.
+On a small card that can be several windows, a query table cut into many parts, or a block run without the
+join. An explicit `--join` does not fall back: where its tables do not fit it stops, by name where its
+rule sees it and with the driver's out-of-memory error where it does not (a seed of 14 care positions
+needs 4 GiB more than that rule checks).
+
+With `--join`, three options decide what is on a card at once, never the bytes:
+
+| option | what it does | device memory |
+| --- | --- | --- |
+| `--join-merge BASES` | joins consecutive reference blocks of up to that many bases as one, so that a seed word's hits are one list and not one per block | the merged blocks' tables are on the card at once |
+| `--join-windows W` | holds the stored bases for one of `W` windows of seed words at a time (at most 64) | the stored bases shrink to about 1/`W` |
+| `--join-deal query` | with several workers and merged blocks, gives every worker the whole reference and a share of the query's chunks | every card holds the whole reference |
+
+Merged blocks are kept apart by a symbol that ends an extension. Where the scores are so large, or a stretch
+without such a symbol so long, that an extension's running score could pass 2^31 across merged blocks, the
+run prints one line (`hspz lossless join: blocks not merged`) and takes the blocks one by one, without the
+windows: the same output, slower. A run without `--join-merge` keeps its windows.
+
+The default build takes a two-step test and runs wherever 0.1.3 ran. A build with the feature
+`join-matrix-native` has a second form of the first step, made of a card's bit-matrix products and chosen at
+run time with `HSPZ_JOIN_PROOF=matrix`. It needs `sm_80` or later, so neither a T4 nor ZLUDA can have it
+([install](../install/)).
 
 ## Many queries against one reference
 

@@ -53,6 +53,7 @@ fn bucket(r: u32) -> usize {
 /// be told from one carrying strong anchors. The frozen budget
 /// protects a top LASTZ-score band, which S0 cannot compute; HSP score is the
 /// available proxy and 10,000 is roughly 4x the campaign's K=2400.
+#[cfg(any(test, feature = "dense-anchors"))]
 const STRONG_HSP_SCORE: i32 = 10_000;
 
 #[derive(Default, Clone, Copy)]
@@ -123,6 +124,7 @@ impl SurvivorAudit {
     /// `emit_survivors`' stable prefix compaction, so attribution is one
     /// monotone walk. Accepted HSPs are appended for AL3/AM1; their coordinate
     /// conversion remains one layer up where chromosome tables are available.
+    #[cfg(any(test, feature = "dense-anchors"))]
     pub fn ingest_survivors(
         &mut self,
         counts: &[u32],

@@ -73,4 +73,9 @@ on the loader path.
 Plain `cargo build` does not run the cuda-oxide device build and is not a
 supported production build.
 
+The lossless join's matrix-product test is not in the default build.
+`cargo oxide build -- --release --locked --features join-matrix-native` adds it, and
+`HSPZ_JOIN_PROOF=matrix` then selects it for a run that uses the join. It needs a card of `sm_80` or later and was
+run on an A100 only; the feature cannot be built for `sm_75` or for ZLUDA.
+
 </DocsLayout>

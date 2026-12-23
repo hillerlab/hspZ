@@ -16,6 +16,9 @@
 # The fixture used for the release: hg38 chr20 against mm39
 # chr19:20000000-24000000 (`samtools faidx`, record names as samtools writes
 # them), 192,899,566 seed hits, default-arm digest 70152625c1a75cb3.
+# The repeat mask is part of the fixture: chr20 has 33,849,977 lower-case bases
+# in it. A copy of hg38 with another mask gives other digests, in both runs of
+# an arm alike.
 #
 # Usage: FIX=<dir with ref.fa qry.fa> assets/tests/sieve-identity.sh
 #        (H1=binary under test, H0=control binary, W=workdir to override)
@@ -37,6 +40,8 @@ H0=${H0:-$H1}
 export CUDA_HOME=${CUDA_HOME:?set CUDA_HOME (CUDA toolkit root) in the environment or ~/.config/hspz/test.env}
 export LD_LIBRARY_PATH=${ZLUDA:+$ZLUDA:}$CUDA_HOME/lib
 W=${W:-$S/hspz-sieve-identity}; rm -rf "$W"; mkdir -p "$W"
+help0=$("$H0" run --help 2>/dev/null || true); nojoin0=(); case $help0 in *--no-join*) nojoin0=(--no-join);; esac
+help1=$("$H1" run --help 2>/dev/null || true); nojoin1=(); case $help1 in *--no-join*) nojoin1=(--no-join);; esac
 
 digest() { (cd "$1" && cat $(ls *.segments 2>/dev/null | LC_ALL=C sort) | sha256sum | cut -c1-16); }
 fail=0
@@ -51,9 +56,9 @@ arm() {
   # (the done scan and the compaction for every chunk) and packs its query per unit, so every arm compares the
   # host filter of small chunks and the pack cache too. It also extends every survivor, so every arm compares
   # a run of survivors on a diagonal taken once, wherever the test side takes it, against all of them extended.
-  env HSPZ_FIND_HITS_GROUPS=0 HSPZ_BUCKET_VOTES=loop HSPZ_TAIL=0 HSPZ_QUERY_PACK_CACHE=0 HSPZ_SETTLE_THREAD=0 ${ENVV:-} HSPZ_GATE_SIEVE=0 HSPZ_DIAGONAL_RUNS=0 "$H0" run -r "$ref" -q "$qry" -o "$W/$name.0" --max-hits "${MAXH:-16711680}" "$@" \
+  env HSPZ_FIND_HITS_GROUPS=0 HSPZ_BUCKET_VOTES=loop HSPZ_TAIL=0 HSPZ_QUERY_PACK_CACHE=0 HSPZ_SETTLE_THREAD=0 ${ENVV:-} HSPZ_GATE_SIEVE=0 HSPZ_DIAGONAL_RUNS=0 "$H0" run -r "$ref" -q "$qry" -o "$W/$name.0" --max-hits "${MAXH:-16711680}" "${nojoin0[@]}" "$@" \
     2> "$W/$name.0.err" || { echo "$name: control run failed"; tail -3 "$W/$name.0.err"; fail=$((fail+1)); return; }
-  env ${ENVV:-} HSPZ_GATE_SIEVE_CHECK=1 "$H1" run -r "$ref" -q "$qry" -o "$W/$name.1" --max-hits "${MAXH:-16711680}" --time "$@" \
+  env ${ENVV:-} HSPZ_GATE_SIEVE_CHECK=1 "$H1" run -r "$ref" -q "$qry" -o "$W/$name.1" --max-hits "${MAXH:-16711680}" "${nojoin1[@]}" --time "$@" \
     2> "$W/$name.1.err" || { echo "$name: sieve run failed"; tail -3 "$W/$name.1.err"; fail=$((fail+1)); return; }
   local d0 d1 state rho check verdict=ok
   d0=$(digest "$W/$name.0"); d1=$(digest "$W/$name.1")
@@ -82,6 +87,23 @@ arm() {
 
 R=$FIX/ref.fa; Q=$FIX/qry.fa
 arm defaults                 on  "$R" "$Q"
+# The automatic join against the same control: the digest only.
+if [ "${#nojoin1[@]}" -gt 0 ]; then
+  env HSPZ_FIND_HITS_GROUPS=0 HSPZ_BUCKET_VOTES=loop HSPZ_TAIL=0 HSPZ_QUERY_PACK_CACHE=0 HSPZ_SETTLE_THREAD=0 HSPZ_GATE_SIEVE=0 HSPZ_DIAGONAL_RUNS=0 "$H0" run -r "$R" -q "$Q" -o "$W/auto-join.0" --max-hits "${MAXH:-16711680}" "${nojoin0[@]}" \
+    2> "$W/auto-join.0.err" || { echo "auto-join: control run failed"; tail -3 "$W/auto-join.0.err"; fail=$((fail+1)); }
+  "$H1" run -r "$R" -q "$Q" -o "$W/auto-join.1" --max-hits "${MAXH:-16711680}" \
+    2> "$W/auto-join.1.err" || { echo "auto-join: automatic run failed"; tail -3 "$W/auto-join.1.err"; fail=$((fail+1)); }
+  if [ -d "$W/auto-join.0" ] && [ -d "$W/auto-join.1" ]; then
+    auto_d0=$(digest "$W/auto-join.0"); auto_d1=$(digest "$W/auto-join.1"); auto_verdict=ok
+    grep -q 'hspz lossless join: strands=' "$W/auto-join.1.err" || auto_verdict=NOJOIN
+    [ "$auto_d0" = "$auto_d1" ] || auto_verdict="DIGEST $auto_d0 vs $auto_d1"
+    [ "$auto_verdict" = ok ] || fail=$((fail+1))
+    printf '%-34s %-5s %-17s %-10s %s\n' "auto-join" "-" "$auto_d1" "-" "$auto_verdict"
+  fi
+  [ -n "${KEEP:-}" ] || rm -rf "$W/auto-join.0" "$W/auto-join.1"
+else
+  echo "auto-join: skipped (the binary under test has no --no-join)"
+fi
 arm hspthresh-2400           on  "$R" "$Q" -H 2400
 arm hspthresh-1500           on  "$R" "$Q" -H 1500
 arm seed-14of22              on  "$R" "$Q" -s 14of22
@@ -436,8 +458,8 @@ rawof() { grep -m1 '^#raw HSPs' "$W/$1.err" | tr -dc '0-9'; }
 [ "$(rawof defaults.1)" = "$(rawof defaults.0)" ] || { echo "defaults: runs were taken without the option"; fail=$((fail+1)); }
 # The option itself: the same files as without it, the rule's record count.
 rm -rf "$W/flag.on" "$W/flag.off"; mkdir -p "$W/flag.on" "$W/flag.off"
-env -u HSPZ_DIAGONAL_RUNS "$H1" run -r "$R" -q "$W/near_qry.fa" -o "$W/flag.on" --max-hits 16711680 --time --diagonal-runs > /dev/null 2> "$W/flag.on.err"
-env -u HSPZ_DIAGONAL_RUNS "$H1" run -r "$R" -q "$W/near_qry.fa" -o "$W/flag.off" --max-hits 16711680 --time > /dev/null 2> "$W/flag.off.err"
+env -u HSPZ_DIAGONAL_RUNS "$H1" run -r "$R" -q "$W/near_qry.fa" -o "$W/flag.on" --max-hits 16711680 "${nojoin1[@]}" --time --diagonal-runs > /dev/null 2> "$W/flag.on.err"
+env -u HSPZ_DIAGONAL_RUNS "$H1" run -r "$R" -q "$W/near_qry.fa" -o "$W/flag.off" --max-hits 16711680 "${nojoin1[@]}" --time > /dev/null 2> "$W/flag.off.err"
 diff -r "$W/flag.on" "$W/flag.off" > /dev/null && [ -n "$(ls "$W/flag.on")" ] || { echo "--diagonal-runs: the files differ from a run without it"; fail=$((fail+1)); }
 [ "$(rawof flag.on)" -lt "$(rawof flag.off)" ] || { echo "--diagonal-runs: no record fewer"; fail=$((fail+1)); }
 [ -n "${KEEP:-}" ] || rm -rf "$W/flag.on" "$W/flag.off"

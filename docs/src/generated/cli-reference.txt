@@ -98,7 +98,7 @@ Options:
   -d, --hit-stats
           Report the hits-per-seed distribution
       --diagonal-runs
-          Extend a run of score-gate survivors on one diagonal once instead of once per seed. For close genomes (a primate against a primate), where every seed of an aligned stretch extends to the same HSP; nothing to gain between distant ones. The output is the same; `#raw HSPs` then counts the records made, which is fewer
+          Extend a run of score-gate survivors on one diagonal once instead of once per seed. For close genomes (a primate against a primate), where every seed of an aligned stretch extends to the same HSP; nothing to gain between distant ones. The output is the same; `#raw HSPs` then counts the records made, which is fewer. With an `--hspthresh` below 0 the option is refused where the table would be used, which it is not with `--dump-raw` or `--hit-stats`
   -u, --cpu-only
           Stop after CPU preprocessing and report seed/hit counts. Needs no GPU
       --dump-raw <DUMP_RAW>
@@ -109,6 +109,13 @@ Options:
           Write output into one `.tar.gz` instead of a directory. Without a path, `<output>.tar.gz` is used. Archived directly from the formatted bytes. In batch mode (`--query-list`) one archive per job is written (`OUT/000001.tar.gz` …) and a custom path value is ignored (a note is printed)
   -h, --help
           Print help
+
+Lossless join:
+      --join                         Require the lossless join: a run that cannot use it stops and says why. Without `--join` and `--no-join` the join is used wherever it applies and its tables fit the device; where it does not, the run says so in one line and takes the path without it. Only hits that provably fail the score gate are dropped, so the same segment files are written either way. With the join, `#raw HSPs` counts the records made, which is fewer
+      --no-join                      Never use the lossless join. The same segment files are written
+      --join-merge <BASES>           With `--join`: consecutive reference blocks of up to this many bases are joined as one (0, the default: every block by itself). The same segment files are written. When a run finds that merged blocks could let an extension's score pass 2^31 (it says so in one line), it runs with unmerged blocks and without windows; the output is the same [default: 0]
+      --join-deal <reference|query>  With several GPUs: `reference` (the default) is the usual scheduling, which may split a reference block's units between workers; `query` gives every worker the whole reference (in merged blocks) and a share of the query's chunks, and needs `--join-merge`. With `--gpus 1` the option changes nothing. The same segment files are written [possible values: reference, query]
+      --join-windows <W>             With `--join`: hold the reference's stored bases for one of this many windows of seed words at a time (0 or 1, the default: the whole reference); at most 64. The same segment files are written. When a run finds that merged blocks could let an extension's score pass 2^31 (it says so in one line), it runs with unmerged blocks and without windows; the output is the same [default: 0]
 
 ------------------------------------------------------------------------------
 
@@ -218,7 +225,7 @@ Options:
   -d, --hit-stats
           Report the hits-per-seed distribution
       --diagonal-runs
-          Extend a run of score-gate survivors on one diagonal once instead of once per seed. For close genomes (a primate against a primate), where every seed of an aligned stretch extends to the same HSP; nothing to gain between distant ones. The output is the same; `#raw HSPs` then counts the records made, which is fewer
+          Extend a run of score-gate survivors on one diagonal once instead of once per seed. For close genomes (a primate against a primate), where every seed of an aligned stretch extends to the same HSP; nothing to gain between distant ones. The output is the same; `#raw HSPs` then counts the records made, which is fewer. With an `--hspthresh` below 0 the option is refused where the table would be used, which it is not with `--dump-raw` or `--hit-stats`
   -u, --cpu-only
           Stop after CPU preprocessing and report seed/hit counts. Needs no GPU
       --dump-raw <DUMP_RAW>
