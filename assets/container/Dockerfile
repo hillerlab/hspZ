@@ -125,7 +125,7 @@ RUN set -eux; \
         bad=$(nm -D --undefined-only "/build/bin/hspZ-$arch" \
                 | grep -oE 'cu[A-Za-z]+_v[0-9]+' \
                 | grep -vE \
-                    'cuDevicePrimaryCtxRelease_v2|cuEventDestroy_v2|cuMemAllocHost_v2|cuMemAlloc_v2|cuMemcpyDtoHAsync_v2|cuMemcpyHtoDAsync_v2|cuMemcpyHtoD_v2|cuMemFree_v2|cuMemGetInfo_v2|cuStreamDestroy_v2' \
+                    'cuDevicePrimaryCtxRelease_v2|cuEventDestroy_v2|cuMemAllocHost_v2|cuMemAlloc_v2|cuMemcpyDtoDAsync_v2|cuMemcpyDtoHAsync_v2|cuMemcpyHtoDAsync_v2|cuMemcpyHtoD_v2|cuMemFree_v2|cuMemGetInfo_v2|cuStreamDestroy_v2' \
                 || true); \
         test -z "$bad" \
             || { echo "FATAL: hspZ-$arch needs post-CUDA-4.0 driver symbols: $bad" >&2; exit 1; }; \
