@@ -10,7 +10,7 @@
 //!
 //! The per-batch pipeline: generate seeds (host, or device via
 //! `seed_kmers`/`scatter_seeds`), `find_num_hits`, the device-resident count
-//! scan (`scan_blocks` + host block-sum walk + `add_block_offsets`),
+//! scan (`scan_blocks_sat` + host block-sum walk + `add_block_offsets`),
 //! `find_hits`, the warp-coalesced score gate, `find_hsps` (X-drop extension),
 //! the done-flag scan and `compress_output`.
 //!
@@ -31,8 +31,39 @@
 //! Every stage is timed on the host clock so the phases add up to wall time;
 //! kernel stages also carry their CUDA-event duration (`gpu ms`).
 
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+pub mod context;
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+pub mod join;
 pub mod kernels;
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve",
+    feature = "join-matrix"
+))]
+pub mod matrix;
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+pub mod proof;
 pub mod sieve;
+
+pub(crate) fn load_device_module(
+    ctx: &Arc<CudaContext>,
+) -> Result<kernels::device::LoadedModule, Box<dyn std::error::Error>> {
+    Ok(kernels::device::load(ctx)?)
+}
 
 use crate::hsp::SegmentPair;
 use crate::seed::Shape;
@@ -98,7 +129,7 @@ fn use_warp_find_hits(num_hits: u32, num_seeds: u32) -> bool {
 /// past that it can move either way: at 16,777,220 the total 16,777,219 rounds
 /// up and is kept, at 16,777,217 the total 16,777,217 rounds down and is not.
 /// `find_hsps` keeps its own f32 test on the original `hspthresh`.
-fn keep_threshold(hspthresh: i32) -> i32 {
+pub(crate) fn keep_threshold(hspthresh: i32) -> i32 {
     let keeps = |t: i64| ((t as i32) as f32 as f64) as i32 >= hspthresh;
     // Lower bound over [i32::MIN, i32::MAX]: `hi` always keeps, nothing below `lo` does.
     let (mut lo, mut hi) = (i64::from(i32::MIN), i64::from(i32::MAX));
@@ -948,6 +979,21 @@ pub struct Engine {
     /// `--paired` bounds (see [`set_pairs`](Self::set_pairs)). `None` on every
     /// other path, which therefore launches exactly the kernels it always did.
     paired: Option<PairedBounds>,
+    /// Bases stored beside every seed position, for the lossless
+    /// join. `None` unless [`Engine::context_build`] was called.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    context: Option<context::Context>,
+    /// What [`Engine::join_strand`] keeps between strands.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    join: Option<join::Join>,
     /// Round 122 (the transition fold): the table set that is not in use, as
     /// index, positions, bucket counts and bucket rows. `fold_active` says
     /// whether the engine's own four are the folded set (every batch, unless
@@ -2095,7 +2141,7 @@ impl Kernels {
         phases: &mut Phases,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let t = Instant::now();
-        let module = kernels::device::load(ctx)?;
+        let module = load_device_module(ctx)?;
         phases.add("module load / JIT", t.elapsed());
         Ok(Self(module))
     }
@@ -2255,6 +2301,18 @@ impl Engine {
             hsp_blocks,
             dump_raw: false,
             paired: None,
+            #[cfg(all(
+                feature = "find-hits-groups",
+                feature = "ref-loc-buckets",
+                feature = "gate-sieve"
+            ))]
+            context: None,
+            #[cfg(all(
+                feature = "find-hits-groups",
+                feature = "ref-loc-buckets",
+                feature = "gate-sieve"
+            ))]
+            join: None,
             fold_alt: None,
             fold_active: false,
             plain_once: false,
@@ -2451,7 +2509,21 @@ impl Engine {
         q_start: &[u32],
         t_lo: &[u32],
         t_hi: &[u32],
-    ) -> Result<(), DriverError> {
+    ) -> crate::Fallible<()> {
+        // The paired count kernel reads the position table, which a windowed
+        // proof build with `hits: false` has released; refuse before allocating
+        // or storing anything.
+        #[cfg(all(
+            feature = "find-hits-groups",
+            feature = "ref-loc-buckets",
+            feature = "gate-sieve"
+        ))]
+        if self.context.is_some() {
+            return Err(
+                "internal: --paired bounds cannot be set on an engine that holds the lossless join's tables"
+                    .into(),
+            );
+        }
         self.paired = Some(PairedBounds {
             q_start: DeviceBuffer::from_host(&self.stream, q_start)?,
             t_lo: DeviceBuffer::from_host(&self.stream, t_lo)?,
@@ -2958,8 +3030,8 @@ impl Engine {
         // grouping for the decision anyway: a grown-once buffer removes both.
         // N7. Both memsets are provably dead: `d_seeds` is fully
         // overwritten by the copy below, and `d_hit_num` by `find_num_hits`'
-        // grid-stride loop over every `id < num_seeds`, before `scan_blocks`
-        // reads it. Under ZLUDA this cut `alloc seeds + counts` 38.3 -> 31.3 ms
+        // grid-stride loop over every `id < num_seeds`, before
+        // `scan_blocks_sat` reads it. Under ZLUDA this cut `alloc seeds + counts` 38.3 -> 31.3 ms
         // but left whole runtime inside noise, so production keeps the zeroing.
         //
         // N3 instead keeps both buffers across batches. The two are
@@ -3127,7 +3199,7 @@ impl Engine {
             num_seeds
         };
         let blocks = scan_len.div_ceil(SCAN_BLOCK);
-        // SAFETY: `scan_blocks` writes one sum for every launched block.
+        // SAFETY: `scan_blocks_sat` writes one sum for every launched block.
         unsafe {
             reserve(
                 &mut self.scr_hit_sums,
@@ -3146,9 +3218,11 @@ impl Engine {
             self.launch_scan_sat(scan_cfg, scan_len)?;
         } else {
             // SAFETY: one element per thread over `num_seeds`, one sum slot per
-            // block.
+            // block. The scan saturates inside a block: a block whose hit
+            // count passes 2^32 - 1 saturates, and the batch is refused by
+            // name in `exclusive_scan_hit_totals`.
             unsafe {
-                self.module.scan_blocks(
+                self.module.scan_blocks_sat(
                     &self.stream,
                     scan_cfg,
                     &mut self.buf_hit_num,
@@ -3240,8 +3314,8 @@ impl Engine {
         if fused {
             self.launch_add_run_offsets(scan_cfg, scan_len)?;
         } else {
-            // SAFETY: same geometry as `scan_blocks`, so block `b` reads offset
-            // `b`.
+            // SAFETY: same geometry as `scan_blocks_sat`, so block `b` reads
+            // offset `b`.
             unsafe {
                 self.module.add_block_offsets(
                     &self.stream,
@@ -3279,6 +3353,23 @@ impl Engine {
             // `add_block_offsets` may still be queued reading them.
             self.sync_pipeline()?;
             return Ok(out);
+        }
+
+        // A resident context holds the lossless join's proof tables (`Words`
+        // has the one form, `Proof`): the ordinary lookup must refuse it, not
+        // read the position table a windowed build may have given up.
+        // `without_join` takes the context out around its lookup. The count
+        // and scan before it read the index table only.
+        #[cfg(all(
+            feature = "find-hits-groups",
+            feature = "ref-loc-buckets",
+            feature = "gate-sieve"
+        ))]
+        if let Some(x) = &self.context {
+            if x.query_swap != self.query_swaps {
+                return Err("internal: the lossless join has another query's bases".into());
+            }
+            return Err("internal: the lossless test is the join's alone".into());
         }
 
         let t = Instant::now();
@@ -5407,6 +5498,10 @@ pub struct Lifecycle {
     /// invariant is `builds + loads == visits`.
     pub index_loads: u32,
     pub engine_creations: u32,
+    /// Visits whose first engine was dropped for the path without the join
+    /// and replaced by a second engine. Each such visit creates two engines
+    /// and uploads the reference twice.
+    pub fallback_visits: u32,
     pub reference_uploads: u32,
     pub query_swaps: u32,
     pub work_units_executed: u32,
@@ -5418,14 +5513,30 @@ impl Lifecycle {
     /// Returns the first violation as a message rather than panicking, so a
     /// caller can report it alongside the rest of a profile.
     pub fn check(&self, visits: u32, work_units: u32) -> Result<(), String> {
+        if self.seed_table_builds + self.index_loads != visits {
+            return Err(format!(
+                "lifecycle: seed_table_builds+index_loads = {}, expected {visits} \
+                 (visits {visits}, work_units {work_units})",
+                self.seed_table_builds + self.index_loads
+            ));
+        }
+        // One engine per visit, plus one rebuilt engine for each visit whose
+        // first engine was dropped for the path without the join.
+        if self.engine_creations != visits + self.fallback_visits {
+            return Err(format!(
+                "lifecycle: engine_creations = {}, expected {} \
+                 (visits {visits}, work_units {work_units}, fallback_visits {})",
+                self.engine_creations,
+                visits + self.fallback_visits,
+                self.fallback_visits
+            ));
+        }
         let want = [
             (
-                "seed_table_builds+index_loads",
-                self.seed_table_builds + self.index_loads,
-                visits,
+                "reference_uploads",
+                self.reference_uploads,
+                visits + self.fallback_visits,
             ),
-            ("engine_creations", self.engine_creations, visits),
-            ("reference_uploads", self.reference_uploads, visits),
             ("query_swaps", self.query_swaps, work_units),
             ("work_units_executed", self.work_units_executed, work_units),
         ];
@@ -5680,7 +5791,7 @@ pub mod sieve_totals {
 /// gate only, `0` keeps the plain gate. Read once; any other value is reported
 /// and runs the default arm.
 #[cfg(feature = "gate-sieve")]
-fn sieve_request() -> (bool, Option<bool>) {
+pub(crate) fn sieve_request() -> (bool, Option<bool>) {
     static REQUEST: std::sync::OnceLock<(bool, Option<bool>)> = std::sync::OnceLock::new();
     *REQUEST.get_or_init(|| match std::env::var("HSPZ_GATE_SIEVE").as_deref() {
         Err(_) | Ok("1") | Ok("scatter") => (true, Some(false)),
@@ -7150,23 +7261,35 @@ fn elementwise() -> LaunchConfig {
 /// the batch total.
 ///
 /// The device scan, the chunk walk and every hit index are `u32`, as in
-/// KegAlign. A batch that expands to more than `u32::MAX` hits (reachable with
-/// unmasked, close-species inputs and bins of about 1 Gbp) used to wrap here in
-/// release builds: a wrapped total above the cap aborted with a misleading
-/// "not monotonic" error, and one below it took the single-chunk path, which
-/// has no monotonicity check, and let `find_hits` write out of bounds. The sum
-/// is taken in `u64` first, so such a batch is refused by name; every batch
-/// that fits scans exactly as before.
+/// KegAlign. The device scan saturates inside a block: a block whose hit
+/// count passes 2^32 - 1 saturates at `u32::MAX`, and the batch is refused
+/// by name. A batch that expands to more than `u32::MAX` hits (reachable with
+/// unmasked, close-species inputs and bins of about 1 Gbp) is refused by
+/// name too: the sum is taken in `u64` first, and a total named after a
+/// saturated block is a lower bound. A block total of exactly `u32::MAX` is
+/// refused as well, because it cannot be told from a saturated one. Every
+/// batch that fits scans exactly.
 fn exclusive_scan_hit_totals(sums: &mut [u32]) -> Result<u32, String> {
     let total: u64 = sums.iter().map(|&s| u64::from(s)).sum();
+    let saturated = sums.contains(&u32::MAX);
     let Ok(total) = u32::try_from(total) else {
+        let at_least = if saturated { "at least " } else { "" };
         return Err(format!(
-            "seed batch expands to {total} seed hits, more than the u32 hit index can \
+            "seed batch expands to {at_least}{total} seed hits, more than the u32 hit index can \
              address ({}; KegAlign's scan wraps here too): soft-mask repeats, or use a \
              smaller -B/-C/-I (a new layout digest)",
             u32::MAX
         ));
     };
+    if saturated {
+        return Err(format!(
+            "seed batch has a block of {SCAN_BLOCK} seeds with at least {} seed hits: its count \
+             reached the most a u32 can say, so an overflow cannot be excluded and the u32 hit \
+             index may not address the batch: soft-mask repeats, or use a smaller -B/-C/-I (a \
+             new layout digest)",
+            u32::MAX
+        ));
+    }
     let mut acc = 0u32;
     for s in sums.iter_mut() {
         let block = *s;
@@ -7354,7 +7477,7 @@ fn fetch_block(
 /// element sits at the previous block's last seed, whose inclusive value is
 /// exactly `sums[b]`; the final `limits.push(num_seeds - 1)` carries
 /// `num_hits`, the total the block-sum scan produced. Both hold by
-/// construction of the two-kernel scan (`scan_blocks` + `add_block_offsets`).
+/// construction of the two-kernel scan (`scan_blocks_sat` + `add_block_offsets`).
 /// Monotonicity is checked over the block sums plus every fetched block; the
 /// full-array check is impossible without the copy.
 fn chunk_limits_sparse(
@@ -7682,9 +7805,9 @@ pub mod tail_totals {
 /// `HSPZ_DIAGONAL_RUNS` decides over the option: `auto` is what the option
 /// asks for, `1` takes the runs for every chunk and `0` for none; `check`
 /// takes them for every chunk, runs each chunk's extension both ways,
-/// compares what the host would keep, and counts.
+/// compares only records with a positive score, and counts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DiagonalRuns {
+pub(crate) enum DiagonalRuns {
     Off,
     /// For a chunk that follows one with more than [`SMALL_TAIL`] survivors:
     /// what `run --diagonal-runs` asks for.
@@ -7706,6 +7829,30 @@ fn diagonal_runs_request() -> Option<DiagonalRuns> {
             None
         }
     })
+}
+
+/// Whether the table of diagonal runs is asked for, given the
+/// `HSPZ_DIAGONAL_RUNS` request and the `--diagonal-runs` option: `On`,
+/// `Auto` and `Check` ask for it, `Off` does not, and where the variable
+/// does not decide (`None`) the option does. `Check` is counted:
+/// it extends every survivor whole as well as by runs, but
+/// then writes the second pass's output and compares only records with a
+/// positive score, so a negative-threshold run under `check` would still
+/// lose the plain path's segments.
+pub(crate) fn diagonal_runs_asked(request: Option<DiagonalRuns>, option: bool) -> bool {
+    match request {
+        Some(DiagonalRuns::On | DiagonalRuns::Auto | DiagonalRuns::Check) => true,
+        Some(DiagonalRuns::Off) => false,
+        None => option,
+    }
+}
+
+/// Whether the table of diagonal runs is asked for: `HSPZ_DIAGONAL_RUNS=1`,
+/// `auto` or `check`, or the `--diagonal-runs` option where the variable
+/// does not decide ([`ask_diagonal_runs`], [`diagonal_runs_asked`]). Whether
+/// it then runs is decided by the engine, chunk by chunk.
+pub(crate) fn diagonal_runs_will_run(asked: bool) -> bool {
+    diagonal_runs_asked(diagonal_runs_request(), asked)
 }
 
 /// The table of a chunk's survivors has at most this many entries
@@ -7954,6 +8101,191 @@ mod tests {
         let word = 0xFF | row << 8;
         assert_eq!(word >> 8, row);
         assert_eq!(word & 0xFF, 0xFF);
+    }
+
+    /// The pure asked-for decision over all ten
+    /// combinations of request (`On`, `Auto`, `Check`, `Off`, `None`)
+    /// and option.
+    #[test]
+    fn diagonal_runs_asked_covers_all_ten_combinations() {
+        use super::{DiagonalRuns, diagonal_runs_asked};
+        for option in [false, true] {
+            assert!(
+                diagonal_runs_asked(Some(DiagonalRuns::On), option),
+                "{option}"
+            );
+            assert!(
+                diagonal_runs_asked(Some(DiagonalRuns::Auto), option),
+                "{option}"
+            );
+            assert!(
+                diagonal_runs_asked(Some(DiagonalRuns::Check), option),
+                "{option}"
+            );
+            assert!(
+                !diagonal_runs_asked(Some(DiagonalRuns::Off), option),
+                "{option}"
+            );
+            assert_eq!(diagonal_runs_asked(None, option), option, "{option}");
+        }
+    }
+
+    /// An ordinary lookup on an engine whose resident
+    /// context is a windowed proof build (`hits: false`, so the whole
+    /// position table was given up) is refused by name, instead of reading
+    /// that table. Needs a device.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn ordinary_lookup_refuses_a_resident_proof_context() {
+        use super::{Engine, EngineConfig, Kernels, Phases};
+        use cuda_core::CudaContext;
+
+        let raw_ref = b"AAAAAC";
+        let shape = crate::seed::Shape::parse("1111").unwrap();
+        let table = crate::seed::SeedTable::build(raw_ref, &shape, 1);
+        let ref_enc = crate::sequence::encode(raw_ref);
+        let sub_mat = crate::scoring::build_sub_mat("", 910, None).unwrap();
+        let ctx = CudaContext::new(0).unwrap();
+        let mut phases = Phases::new();
+        let kernels = Kernels::load(&ctx, &mut phases).unwrap();
+        let mut engine = Engine::new(
+            &ctx,
+            &kernels,
+            EngineConfig {
+                index_table: &table.index_table,
+                pos_table: &table.pos_table,
+                ref_seq: &ref_enc,
+                sub_mat: &sub_mat,
+                seed_size: shape.size as u32,
+                xdrop: 910,
+                hspthresh: 3000,
+                noentropy: false,
+                max_hits: 1024,
+                hit_capacity: 0,
+                timing: false,
+                hsp_blocks: 0,
+                fold: None,
+            },
+            &mut phases,
+        )
+        .unwrap();
+        engine
+            .context_build(super::context::Config {
+                test: super::context::Test::Proof,
+                free: 0,
+                raw: raw_ref,
+                bytes_per_hit: crate::plan::device_bytes_per_hit(
+                    shape.kmer_size,
+                    1,
+                    250_000,
+                    false,
+                )
+                .unwrap(),
+                hits: false,
+                threads: 1,
+                windows: 2,
+                blocks_not_merged: false,
+                auto: false,
+                query_bases: 5,
+            })
+            .unwrap();
+        let raw_qry = b"AAAAA";
+        let raw_qry_rc = b"TTTTT";
+        engine
+            .swap_query(
+                &crate::sequence::encode(raw_qry),
+                &crate::sequence::encode(raw_qry_rc),
+            )
+            .unwrap();
+        engine.context_query(raw_qry, raw_qry_rc).unwrap();
+        engine.upload_seeds(0, &[0u64]).unwrap();
+        let e = engine
+            .seed_and_filter(0, false)
+            .err()
+            .expect("ordinary lookup must refuse a resident proof context");
+        assert!(
+            e.to_string()
+                .contains("the lossless test is the join's alone"),
+            "{e}"
+        );
+    }
+
+    /// `--paired` bounds cannot be set after a
+    /// context is resident, because the paired count kernel reads the position
+    /// table a windowed proof build (`hits: false`) has released. Needs a device.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn pairs_are_refused_on_an_engine_with_proof_tables() {
+        use super::{Engine, EngineConfig, Kernels, Phases};
+        use cuda_core::CudaContext;
+
+        let raw_ref = b"AAAAAC";
+        let shape = crate::seed::Shape::parse("1111").unwrap();
+        let table = crate::seed::SeedTable::build(raw_ref, &shape, 1);
+        let ref_enc = crate::sequence::encode(raw_ref);
+        let sub_mat = crate::scoring::build_sub_mat("", 910, None).unwrap();
+        let ctx = CudaContext::new(0).unwrap();
+        let mut phases = Phases::new();
+        let kernels = Kernels::load(&ctx, &mut phases).unwrap();
+        let mut engine = Engine::new(
+            &ctx,
+            &kernels,
+            EngineConfig {
+                index_table: &table.index_table,
+                pos_table: &table.pos_table,
+                ref_seq: &ref_enc,
+                sub_mat: &sub_mat,
+                seed_size: shape.size as u32,
+                xdrop: 910,
+                hspthresh: 3000,
+                noentropy: false,
+                max_hits: 1024,
+                hit_capacity: 0,
+                timing: false,
+                hsp_blocks: 0,
+                fold: None,
+            },
+            &mut phases,
+        )
+        .unwrap();
+        engine
+            .context_build(super::context::Config {
+                test: super::context::Test::Proof,
+                free: 0,
+                raw: raw_ref,
+                bytes_per_hit: crate::plan::device_bytes_per_hit(
+                    shape.kmer_size,
+                    1,
+                    250_000,
+                    false,
+                )
+                .unwrap(),
+                hits: false,
+                threads: 1,
+                windows: 2,
+                blocks_not_merged: false,
+                auto: false,
+                query_bases: 0,
+            })
+            .unwrap();
+        let e = engine
+            .set_pairs(&[0], &[0], &[6])
+            .expect_err("--paired bounds must refuse an engine holding proof tables");
+        assert!(
+            e.to_string()
+                .contains("cannot be set on an engine that holds the lossless join's tables"),
+            "{e}"
+        );
     }
 
     /// The sieve's guard: a sample every `period` launches, the plain gate
@@ -8560,6 +8892,7 @@ mod tests {
             seed_table_builds: 2,
             index_loads: 0,
             engine_creations: 2,
+            fallback_visits: 0,
             reference_uploads: 2,
             query_swaps: 6,
             work_units_executed: 6,
@@ -8611,6 +8944,53 @@ mod tests {
         );
     }
 
+    /// Engine creations and reference uploads are exact: visits plus the
+    /// visits whose engine was rebuilt for the path without the join.
+    #[test]
+    fn lifecycle_counts_rebuilt_engines_exactly() {
+        let base = Lifecycle {
+            seed_table_builds: 2,
+            index_loads: 0,
+            engine_creations: 3,
+            fallback_visits: 0,
+            reference_uploads: 2,
+            query_swaps: 6,
+            work_units_executed: 6,
+        };
+        let err = base.check(2, 6).unwrap_err();
+        assert!(
+            err.contains("engine_creations"),
+            "3 engines for 2 visits, no fall-back: {err}"
+        );
+        let fell_back = Lifecycle {
+            fallback_visits: 1,
+            reference_uploads: 3,
+            ..base
+        };
+        assert!(fell_back.check(2, 6).is_ok(), "{:?}", fell_back.check(2, 6));
+        let short = Lifecycle {
+            engine_creations: 2,
+            fallback_visits: 1,
+            reference_uploads: 3,
+            ..base
+        };
+        let err = short.check(2, 6).unwrap_err();
+        assert!(
+            err.contains("engine_creations"),
+            "2 engines for 2 visits with a fall-back: {err}"
+        );
+        let short_uploads = Lifecycle {
+            fallback_visits: 1,
+            reference_uploads: 2,
+            ..base
+        };
+        let err = short_uploads.check(2, 6).unwrap_err();
+        assert!(
+            err.contains("reference_uploads"),
+            "3 engines and 2 uploads for 2 visits with a fall-back: {err}"
+        );
+    }
+
     #[test]
     fn pinned_hit_cap_is_not_replaced_by_device_derivation() {
         assert_eq!(super::adopt_max_hits(99_165_440, 16_711_680), 99_165_440);
@@ -8636,6 +9016,128 @@ mod tests {
         let mut sums = vec![u32::MAX, 16_399_514];
         let err = exclusive_scan_hit_totals(&mut sums).unwrap_err();
         assert!(err.contains("4311366809"), "{err}");
+        assert!(err.contains("u32 hit index"), "{err}");
+    }
+
+    /// Test-only model of the device hit-count scan: the in-block inclusive
+    /// running sums, one per count, and the block totals, one per block of
+    /// `SCAN_BLOCK` counts. Saturates inside a block (`scan_blocks_sat`).
+    fn model_hit_scan(counts: &[u32]) -> (Vec<u32>, Vec<u32>) {
+        let block = super::SCAN_BLOCK as usize;
+        let mut running = Vec::with_capacity(counts.len());
+        let mut totals = Vec::new();
+        for chunk in counts.chunks(block) {
+            let mut acc = 0u32;
+            for &c in chunk {
+                acc = acc.saturating_add(c);
+                running.push(acc);
+            }
+            totals.push(acc);
+        }
+        (running, totals)
+    }
+
+    /// (a): Within one block the saturating scan reads `u32::MAX` for
+    /// 20 x 214,748,365 counts (2^32 + 4 in exact arithmetic), and the
+    /// batch is refused by name.
+    #[test]
+    fn hit_scan_within_one_block_saturates() {
+        let mut counts = vec![214_748_365u32; 20];
+        counts.resize(super::SCAN_BLOCK as usize, 0);
+
+        let (_, totals) = model_hit_scan(&counts);
+        assert_eq!(totals, vec![u32::MAX]);
+        let mut sums = totals;
+        let err = exclusive_scan_hit_totals(&mut sums).unwrap_err();
+        assert!(err.contains("at least"), "{err}");
+        assert!(err.contains("u32 hit index"), "{err}");
+        assert!(err.contains("4294967295"), "{err}");
+    }
+
+    /// (b): Across blocks the host `u64` sum sees the overflow
+    /// (2 x 2^31 = 4294967296), with no saturated block, so
+    /// the refusal is exact rather than "at least".
+    #[test]
+    fn hit_scan_across_blocks_total_beyond_u32() {
+        let scan = super::SCAN_BLOCK as usize;
+        let mut counts = vec![0u32; 2 * scan];
+        counts[0] = 1 << 31;
+        counts[scan] = 1 << 31;
+        let (_, totals) = model_hit_scan(&counts);
+        assert_eq!(totals, vec![1 << 31, 1 << 31]);
+        let mut sums = totals;
+        let err = exclusive_scan_hit_totals(&mut sums).unwrap_err();
+        assert!(err.contains("4294967296"), "{err}");
+        assert!(!err.contains("at least"), "{err}");
+    }
+
+    /// (c): Exactly `u32::MAX` hits over two blocks, neither of
+    /// them saturated, fits and scans exactly.
+    #[test]
+    fn hit_scan_exactly_u32_max_over_two_blocks() {
+        let scan = super::SCAN_BLOCK as usize;
+        let mut counts = vec![0u32; 2 * scan];
+        counts[0] = u32::MAX - 1;
+        counts[scan] = 1;
+        let (_, totals) = model_hit_scan(&counts);
+        assert_eq!(totals, vec![u32::MAX - 1, 1]);
+        let mut sums = totals;
+        assert_eq!(exclusive_scan_hit_totals(&mut sums), Ok(u32::MAX));
+        assert_eq!(sums, vec![0, u32::MAX - 1]);
+    }
+
+    /// (d): No hits in 600 seeds: 600 counts span three blocks,
+    /// every running sum and block total is 0, and the batch scans to Ok(0).
+    #[test]
+    fn hit_scan_no_hits() {
+        let counts = vec![0u32; 600];
+        let (running, totals) = model_hit_scan(&counts);
+        assert_eq!(totals, vec![0, 0, 0]);
+        assert!(running.iter().all(|&v| v == 0));
+        let mut sums = totals;
+        assert_eq!(exclusive_scan_hit_totals(&mut sums), Ok(0));
+        assert_eq!(sums, vec![0, 0, 0]);
+    }
+
+    /// (e): 3,000,000,000 hits (over a 332,401,664 cap but well
+    /// inside `u32`): no block saturates, and the batch scans to
+    /// Ok(3,000,000,000), with running sums against the exact totals.
+    #[test]
+    fn hit_scan_totals_over_hit_cap_that_fit_u32() {
+        let counts = vec![3_000_000u32; 1000];
+        let (running, totals) = model_hit_scan(&counts);
+        assert_eq!(running.len(), counts.len());
+        assert_eq!(
+            totals,
+            vec![768_000_000, 768_000_000, 768_000_000, 696_000_000]
+        );
+        assert_eq!(running.last(), Some(&696_000_000u32));
+        let mut sums = totals;
+        assert_eq!(exclusive_scan_hit_totals(&mut sums), Ok(3_000_000_000));
+    }
+
+    /// (f): One seed with `u32::MAX` hits, alone in its block
+    /// with the other blocks zero, is refused as a (possible) saturation.
+    #[test]
+    fn hit_scan_one_seed_of_u32_max_alone() {
+        let scan = super::SCAN_BLOCK as usize;
+        let mut counts = vec![0u32; 2 * scan];
+        counts[0] = u32::MAX;
+        let (_, totals) = model_hit_scan(&counts);
+        assert_eq!(totals, vec![u32::MAX, 0]);
+        let mut sums = totals;
+        let err = exclusive_scan_hit_totals(&mut sums).unwrap_err();
+        assert!(err.contains("at least"), "{err}");
+        assert!(err.contains("u32 hit index"), "{err}");
+    }
+
+    /// (g): A saturated block beside others: the `u64` total is
+    /// only a lower bound, so the refusal says "at least" that total.
+    #[test]
+    fn hit_scan_saturated_block_beside_others_at_least_total() {
+        let mut sums = vec![u32::MAX, 16_399_514];
+        let err = exclusive_scan_hit_totals(&mut sums).unwrap_err();
+        assert!(err.contains("at least 4311366809"), "{err}");
         assert!(err.contains("u32 hit index"), "{err}");
     }
 
@@ -8935,6 +9437,39 @@ mod tests {
             chunk_limits(&full, 500, 600),
         );
         let _ = fetches;
+    }
+
+    /// Both production chunk walkers cut a plateau
+    /// at the cap the way the other `chunk_limits` tests pin it. A boundary
+    /// tuple is `(start_seed, end_seed_inclusive, start_hit, end_hit)`, and the
+    /// walk ends a chunk at the last seed whose cumulative count is still below
+    /// the limit (`partition_point(|v| v < limit) - 1`), so a plateau sitting
+    /// exactly on the cap falls in the next chunk. Cumulative `[0, 4, 4, 5]`
+    /// (the `cap_walk_cuts_at_the_first_reaching_seed` fixture's shape: the
+    /// first word has no hits, its first transition variant has four, a later
+    /// word the fifth) at cap 4: the first chunk is seed 0 alone with 0 hits,
+    /// and the rest, plateau included, is the second chunk. Capacity 5 admits
+    /// that final chunk's delta of 5 exactly; the boundaries do not depend on
+    /// it beyond that.
+    #[test]
+    fn cap_walks_cut_after_a_plateau_at_the_cap() {
+        use super::SCAN_BLOCK;
+        let cumulative = [0u32, 4, 4, 5];
+        let expected = vec![(0, 0, 0, 0), (1, 3, 0, 5)];
+        assert_eq!(chunk_limits(&cumulative, 4, 5).unwrap(), expected);
+        // One scan block (`SCAN_BLOCK` = 256 seeds): the block sums are the
+        // exclusive scan `[0]`, and the fetch hands back the whole array.
+        let n = cumulative.len();
+        let sums = vec![0u32; n.div_ceil(SCAN_BLOCK as usize)];
+        let mut fetches = 0usize;
+        let mut fetch = |b: usize| -> Result<Vec<u32>, String> {
+            fetches += 1;
+            let lo = b * SCAN_BLOCK as usize;
+            Ok(cumulative[lo..(lo + SCAN_BLOCK as usize).min(n)].to_vec())
+        };
+        let sparse = chunk_limits_sparse(&mut fetch, &sums, n as u32, 5, 4, 5).unwrap();
+        assert_eq!(sparse, expected);
+        assert_eq!(fetches, 1);
     }
 
     #[test]

@@ -44,6 +44,7 @@ preload=()
 [ -n "${HIPFIX:-}" ] && [ -f "$HIPFIX" ] && preload=(--ld-preload "$HIPFIX")
 
 [ -x "$HSPZ" ]     || { echo "no hspZ binary at $HSPZ - run: cargo oxide build -- --release"; exit 1; }
+help=$("$HSPZ" run --help 2>/dev/null || true); nojoin=(); case $help in *--no-join*) nojoin=(--no-join);; esac
 [ -x "$KEGALIGN" ] || { echo "no oracle at $KEGALIGN"; exit 1; }
 
 echo "workdir: $WORK"
@@ -124,7 +125,7 @@ echo "--- max_hits chunking fallback ---"
 # covers the same failure with the data present but hspZ crashing.
 if [ -f "$TESTDATA/apple.fasta.gz" ] && [ -f "$TESTDATA/orange.fasta.gz" ]; then
     fb() { HSPZ_DIAGONAL_RUNS=${3:-0} "$HSPZ" run --reference "$TESTDATA/apple.fasta.gz" --query "$TESTDATA/orange.fasta.gz" \
-            --output "$1" ${2:+--max-hits $2} 2>&1 | tr -d ' '; }
+            --output "$1" ${2:+--max-hits $2} "${nojoin[@]}" 2>&1 | tr -d ' '; }
     mkdir -p "$WORK/fb_def" "$WORK/fb_cap" "$WORK/fb_cap2" "$WORK/fb_cap3"
     raw_def=$(fb "$WORK/fb_def" | grep -o '#rawHSPs:[0-9]*')
     raw_cap=$(fb "$WORK/fb_cap" 1000 | grep -o '#rawHSPs:[0-9]*')
@@ -182,7 +183,7 @@ for arm in single multi; do
     for cap in "" 400000; do
         d="$WORK/mb_$arm$cap"; rm -rf "$d"; mkdir -p "$d"
         "$HSPZ" run --reference "$WORK/rep_ref.fa" --query "$WORK/rep_qry.fa" \
-            --output "$d" --seq-block-size $bs ${cap:+--max-hits $cap} >/dev/null 2>&1
+            --output "$d" --seq-block-size $bs ${cap:+--max-hits $cap} "${nojoin[@]}" >/dev/null 2>&1
     done
 done
 # Four switches that must be invisible. --no-ref-prefetch only moves *when* the
@@ -197,7 +198,7 @@ for extra in --no-ref-prefetch --no-async-stages --no-async-seed-copy "--gpus 2"
     d="$WORK/mb_multi$(echo "$extra" | tr -d ' -')"; rm -rf "$d"; mkdir -p "$d"
     # shellcheck disable=SC2086
     "$HSPZ" run --reference "$WORK/rep_ref.fa" --query "$WORK/rep_qry.fa" --output "$d" \
-        --seq-block-size 20000 $extra >/dev/null 2>&1
+        --seq-block-size 20000 $extra "${nojoin[@]}" >/dev/null 2>&1
 done
 for c in "multiblock:mb_single:mb_multi:exact" \
          "multiblock_chunked:mb_single400000:mb_multi400000:gate" \

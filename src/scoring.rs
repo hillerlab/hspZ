@@ -33,7 +33,8 @@ const DEFAULT_ACGT: [[i32; 4]; 4] = [
 /// Builds the `NUC x NUC` matrix `find_hsps` indexes with the device alphabet.
 ///
 /// # Example
-/// ```
+/// (The item is private to the crate, so this is not run as a doctest.)
+/// ```ignore
 /// let m = build_sub_mat("", 910, None).unwrap();
 /// assert_eq!(m.len(), 64); // NUC x NUC
 /// assert_eq!(m[0], 91);    // the blastz A-A match score

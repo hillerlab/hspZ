@@ -74,19 +74,41 @@ const GATHER_ROW: usize = 36;
 const GATHER_SLOTS: usize = 6 * GATHER_ROW;
 /// `parameters.h: NUC`.
 const NUC: usize = 8;
+/// Survivors one warp of `context_keep` holds back before it writes them out
+/// together: a round adds at most 32, and above 64 they go.
+#[cfg(feature = "gate-sieve")]
+const CONTEXT_STAGE: u32 = 96;
+/// Survivors one lane of `proof_join_two` holds before its warp collects them:
+/// it looks every two rounds, so as many may come on top.
+#[cfg(feature = "gate-sieve")]
+const JOIN_ROWS: u32 = 8;
 
 #[cuda_host::cuda_module]
 pub mod device {
     #[cfg(feature = "dense-anchors")]
     use super::NO_SIEVE;
+    #[cfg(feature = "gate-sieve")]
+    use super::{
+        CONTEXT_STAGE, GATHER_ROW, GATHER_SLOTS, JOIN_ROWS, SIEVE_GATHER, SIEVE_OPEN, SIEVE_SCATTER,
+    };
     use super::{FULL_MASK, NUC, NUM_WARPS, SCAN_BLOCK, SegmentPair, WARP_SIZE};
     #[cfg(feature = "gate-sieve")]
-    use super::{GATHER_ROW, GATHER_SLOTS, SIEVE_GATHER, SIEVE_OPEN, SIEVE_SCATTER};
+    use crate::gpu::context;
+    #[cfg(feature = "join-matrix")]
+    use crate::gpu::matrix;
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    use crate::gpu::proof::{self, Pair};
     #[cfg(feature = "dense-anchors")]
     use crate::gpu::sieve;
     #[cfg(all(feature = "ref-loc-buckets", feature = "gate-sieve"))]
-    use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU64};
+    use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32, DeviceAtomicU64};
     use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, thread, warp};
+    #[cfg(feature = "join-matrix-native")]
+    use cuda_device::{ptx_asm, wmma};
 
     /// Does nothing. Launched in a loop to price a launch under ZLUDA, where
     /// every dispatch pays PTX-to-HIP translation. The
@@ -2025,6 +2047,1314 @@ pub mod device {
             }
             lo += c;
             b += 1;
+        }
+    }
+
+    /// Adds a round's survivors (`mask`: the lanes that hold one, each with its
+    /// table entry and the owner's query position) to the `held` ones of warp
+    /// `w`, and writes them all out when the next round might not fit, or when
+    /// `mask` is 0. Returns how many are still held. Every lane of the warp
+    /// must call it with the same `held` and `mask`.
+    ///
+    /// # Safety
+    /// Every held entry must be below the position table's length, `counter`
+    /// must point to the launch's count of survivors, and `anchors` must have at
+    /// least `capacity` slots.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn context_keep(
+        w: u32,
+        lane: u32,
+        held: u32,
+        mask: u32,
+        entry: u32,
+        query_loc: u32,
+        pos_table: &[u32],
+        seed_size: u32,
+        capacity: u32,
+        counter: *mut u32,
+        anchors: &mut DisjointSlice<u64>,
+    ) -> u32 {
+        static mut STAGE: SharedArray<u64, { NUM_WARPS * CONTEXT_STAGE as usize }> =
+            SharedArray::UNINIT;
+
+        let base = w * CONTEXT_STAGE;
+        if (mask >> lane) & 1 != 0 {
+            let rank = (mask & ((1 << lane) - 1)).count_ones();
+            unsafe {
+                STAGE[(base + held + rank) as usize] = entry as u64 | ((query_loc as u64) << 32);
+            }
+        }
+        let held = held + mask.count_ones();
+        if mask != 0 && held <= CONTEXT_STAGE - WARP_SIZE {
+            return held;
+        }
+        // Make every lane's entries visible to the lanes that write them out.
+        warp::sync_mask(FULL_MASK);
+        let mut slot = 0u32;
+        if lane == 0 {
+            slot = unsafe { DeviceAtomicU32::from_ptr(counter) }
+                .fetch_add(held, AtomicOrdering::Relaxed);
+        }
+        let slot = warp::shuffle_sync(FULL_MASK, slot, 0);
+        let mut i = lane;
+        while i < held {
+            // The count stays below the chunk's hits, so this does not wrap.
+            if slot + i < capacity {
+                unsafe {
+                    let kept = STAGE[(base + i) as usize];
+                    let ref_loc = *pos_table.get_unchecked(kept as u32 as usize) + seed_size;
+                    *anchors.get_unchecked_mut((slot + i) as usize) =
+                        ref_loc as u64 | (kept & 0xFFFF_FFFF_0000_0000);
+                }
+            }
+            i += WARP_SIZE;
+        }
+        // And every read done before the next round overwrites them.
+        warp::sync_mask(FULL_MASK);
+        0
+    }
+
+    /// Adds a run of k-mers to their histogram.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[kernel]
+    pub fn join_count(kmers: &[u32], n: u32, counts: *mut u32) {
+        const INVALID: u32 = 1 << 31;
+        let stride = thread::blockDim_x() * thread::gridDim_x();
+        let mut i = thread::blockDim_x() * thread::blockIdx_x() + thread::threadIdx_x();
+        while i < n {
+            let k = kmers[i as usize];
+            if k != INVALID {
+                // SAFETY: a k-mer is below the histogram's length, and the
+                // histogram is only touched through this atomic.
+                unsafe {
+                    DeviceAtomicU32::from_ptr(counts.add(k as usize))
+                        .fetch_add(1, AtomicOrdering::Relaxed);
+                }
+            }
+            i += stride;
+        }
+    }
+
+    /// How many hits a query position with each k-mer has: the entries of
+    /// the lists its seeds look up, the k-mer's own and those of `variants`. They are
+    /// different lists of one table, so their sum fits as the table's length does.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[kernel]
+    pub fn join_word_hits(
+        ref_ends: &[u32],
+        variants: u32,
+        n_words: u32,
+        mut hits: DisjointSlice<u32>,
+    ) {
+        let stride = thread::blockDim_x() * thread::gridDim_x();
+        let mut k = thread::blockDim_x() * thread::blockIdx_x() + thread::threadIdx_x();
+        while k < n_words {
+            let len = |q: u32| {
+                let (start, end) = kmer_span(ref_ends, q);
+                end - start
+            };
+            let mut n = len(k);
+            let mut rest = variants;
+            while rest != 0 {
+                n += len(k ^ (2 << (2 * rest.trailing_zeros())));
+                rest &= rest - 1;
+            }
+            // SAFETY: guarded by the loop; every word has one thread.
+            unsafe { *hits.get_unchecked_mut(k as usize) = n };
+            k += stride;
+        }
+    }
+
+    /// Adds the hits of the `n` positions from `start` on to the totals of
+    /// the query ranges that hold them. The first `n_ranges` entries of `starts` and
+    /// `ends` are the ranges in ascending order (what follows them is an earlier
+    /// call's); the last position of one may be the first of the next, and then it
+    /// counts for both. Every position lies in a range. A block takes `256 * rows`
+    /// positions in a row, so that few threads see a range end.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    pub fn join_range_hits(
+        kmers: &[u32],
+        start: u32,
+        n: u32,
+        rows: u32,
+        word_hits: &[u32],
+        starts: &[u32],
+        ends: &[u32],
+        n_ranges: u32,
+        totals: *mut u64,
+    ) {
+        const INVALID: u32 = 1 << 31;
+        let width = thread::blockDim_x();
+        let begin = thread::blockIdx_x() * width * rows;
+        let mut i = begin + thread::threadIdx_x();
+        let last = if n - begin < width * rows {
+            n
+        } else {
+            begin + width * rows
+        };
+        if i >= last {
+            return;
+        }
+        // The last range that starts at or before the thread's first position.
+        let (mut lo, mut hi) = (0u32, n_ranges);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if starts[mid as usize] <= start + i {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut r = lo - 1;
+        let next_of = |r: u32| {
+            if r + 1 < n_ranges {
+                starts[r as usize + 1]
+            } else {
+                u32::MAX
+            }
+        };
+        let add = |r: u32, n: u64| {
+            if n != 0 {
+                // SAFETY: one total per range, only touched through this atomic.
+                unsafe {
+                    DeviceAtomicU64::from_ptr(totals.add(r as usize))
+                        .fetch_add(n, AtomicOrdering::Relaxed);
+                }
+            }
+        };
+        let (mut first, mut next) = (starts[r as usize], next_of(r));
+        let mut sum = 0u64;
+        while i < last {
+            let at = start + i;
+            while next <= at {
+                add(r, sum);
+                sum = 0;
+                r += 1;
+                (first, next) = (next, next_of(r));
+            }
+            let k = kmers[i as usize];
+            if k != INVALID {
+                let hits = word_hits[k as usize] as u64;
+                sum += hits;
+                if at == first && r > 0 && at < ends[r as usize - 1] {
+                    add(r - 1, hits);
+                }
+            }
+            i += width;
+        }
+        add(r, sum);
+    }
+
+    /// Puts the positions from `start` on into their k-mers' lists.
+    /// `ends` holds the end of every list and, once every position is in, its
+    /// start. The order inside a list is that of the threads: the join's hits
+    /// are a set.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[kernel]
+    pub fn join_scatter(
+        kmers: &[u32],
+        start: u32,
+        n: u32,
+        ends: *mut u32,
+        mut positions: DisjointSlice<u32>,
+    ) {
+        const INVALID: u32 = 1 << 31;
+        let stride = thread::blockDim_x() * thread::gridDim_x();
+        let mut i = thread::blockDim_x() * thread::blockIdx_x() + thread::threadIdx_x();
+        while i < n {
+            let k = kmers[i as usize];
+            if k != INVALID {
+                // SAFETY: as `join_count`; every k-mer takes as many slots as it
+                // was counted, below its list's end and each once.
+                unsafe {
+                    let at = DeviceAtomicU32::from_ptr(ends.add(k as usize))
+                        .fetch_sub(1, AtomicOrdering::Relaxed)
+                        - 1;
+                    *positions.get_unchecked_mut(at as usize) = start + i;
+                }
+            }
+            i += stride;
+        }
+    }
+
+    /// How many rounds of one warp the join takes for every
+    /// word: a reference list of `n` entries against query lists of `m` in all
+    /// is `n * ceil(m / 32)`. Writes the sums up to and including each word
+    /// within its block of words, every block's total, and the hits (`n * m`).
+    ///
+    /// `ref_ends[k]` is where the reference list of `k` ends, and the next one
+    /// starts; `qry_starts` has a last entry of its own.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[kernel]
+    pub fn join_work(
+        ref_ends: &[u32],
+        qry_starts: &[u32],
+        variants: u32,
+        n_words: u32,
+        mut work: DisjointSlice<u64>,
+        mut block_work: DisjointSlice<u64>,
+        mut block_hits: DisjointSlice<u64>,
+    ) {
+        const WARPS: usize = (SCAN_BLOCK / WARP_SIZE) as usize;
+        static mut WARP_WORK: SharedArray<u64, WARPS> = SharedArray::UNINIT;
+        static mut WARP_HITS: SharedArray<u64, WARPS> = SharedArray::UNINIT;
+
+        let tid = thread::threadIdx_x();
+        let bid = thread::blockIdx_x();
+        let k = bid * SCAN_BLOCK + tid;
+        let lane = tid % WARP_SIZE;
+        let w = (tid / WARP_SIZE) as usize;
+        let (mut v, mut h) = (0u64, 0u64);
+        if k < n_words {
+            let before = if k > 0 { ref_ends[k as usize - 1] } else { 0 };
+            let n = (ref_ends[k as usize] - before) as u64;
+            if n != 0 {
+                let len = |q: u32| (qry_starts[q as usize + 1] - qry_starts[q as usize]) as u64;
+                let mut m = len(k);
+                let mut rest = variants;
+                while rest != 0 {
+                    m += len(k ^ (2 << (2 * rest.trailing_zeros())));
+                    rest &= rest - 1;
+                }
+                v = n * m.div_ceil(WARP_SIZE as u64);
+                h = n * m;
+            }
+        }
+        let mut off = 1;
+        while off < WARP_SIZE {
+            let (a, b) = (
+                warp::shuffle_up_u64_sync(FULL_MASK, v, off),
+                warp::shuffle_up_u64_sync(FULL_MASK, h, off),
+            );
+            if lane >= off {
+                v += a;
+                h += b;
+            }
+            off <<= 1;
+        }
+        if lane == WARP_SIZE - 1 {
+            unsafe {
+                WARP_WORK[w] = v;
+                WARP_HITS[w] = h;
+            }
+        }
+        thread::sync_threads();
+        if tid == 0 {
+            let (mut sum, mut hits) = (0u64, 0u64);
+            for i in 0..WARPS {
+                let n = unsafe { WARP_WORK[i] };
+                unsafe { WARP_WORK[i] = sum };
+                sum += n;
+                hits += unsafe { WARP_HITS[i] };
+            }
+            // SAFETY: one slot per launched block.
+            unsafe {
+                *block_work.get_unchecked_mut(bid as usize) = sum;
+                *block_hits.get_unchecked_mut(bid as usize) = hits;
+            }
+        }
+        thread::sync_threads();
+        if k < n_words {
+            // SAFETY: guarded by `k < n_words`.
+            unsafe { *work.get_unchecked_mut(k as usize) = v + WARP_WORK[w] };
+        }
+    }
+
+    /// [`add_block_offsets`] for 64-bit sums.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[kernel]
+    pub fn join_work_offsets(mut work: DisjointSlice<u64>, offsets: &[u64], n: u32) {
+        let i = thread::blockIdx_x() * SCAN_BLOCK + thread::threadIdx_x();
+        if i < n {
+            let add = offsets[(i / SCAN_BLOCK) as usize];
+            // SAFETY: guarded by `i < n`.
+            unsafe { *work.get_unchecked_mut(i as usize) += add };
+        }
+    }
+
+    /// The bases the lossless join stores beside every entry of a
+    /// position table (`gpu::proof`), from the sequence's raw planes.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[kernel]
+    pub fn proof_fill(
+        pos_table: &[u32],
+        planes: &[u64],
+        free: u32,
+        seed_size: u32,
+        n: u32,
+        mut inner: DisjointSlice<Pair>,
+        mut outer: DisjointSlice<Pair>,
+    ) {
+        let stride = thread::blockDim_x() * thread::gridDim_x();
+        let mut i = thread::blockDim_x() * thread::blockIdx_x() + thread::threadIdx_x();
+        while i < n {
+            // SAFETY: `i < n`, the length of the position table and of both
+            // pairs' tables, and an entry is a base of the packed sequence.
+            unsafe {
+                let pos = *pos_table.get_unchecked(i as usize);
+                let (a, b) = context::words(planes.as_ptr(), pos, free, seed_size);
+                *inner.get_unchecked_mut(i as usize) = Pair { a, b };
+                *outer.get_unchecked_mut(i as usize) =
+                    proof::outer(planes.as_ptr(), pos, free, seed_size);
+            }
+            i += stride;
+        }
+    }
+
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[inline(always)]
+    fn shuffle_pair(p: Pair, lane: u32) -> Pair {
+        let word = |w: u64| {
+            let lo = warp::shuffle_sync(FULL_MASK, w as u32, lane);
+            let hi = warp::shuffle_sync(FULL_MASK, (w >> 32) as u32, lane);
+            lo as u64 | ((hi as u64) << 32)
+        };
+        Pair {
+            a: word(p.a),
+            b: word(p.b),
+        }
+    }
+
+    /// The lossless join: `gpu::proof`'s test in two steps.
+    /// What the first one cannot
+    /// decide is tested again by [`proof::still_undecided`], from the same stored
+    /// bases, before its place in both sequences is written out: after a warp has
+    /// collected them, 32 at a time, whichever lanes they are from.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    pub fn proof_join_two(
+        ref_ends: &[u32],
+        pos_table: &[u32],
+        inner: &[Pair],
+        outer: &[Pair],
+        qry_starts: &[u32],
+        qry_pos: &[u32],
+        qry_inner: &[Pair],
+        qry_outer: &[Pair],
+        work: &[u64],
+        variants: u32,
+        seed_size: u32,
+        free: u32,
+        rule: proof::Rule,
+        weak: i32,
+        strong: i32,
+        open: i32,
+        keep: i32,
+        begin: u64,
+        end: u64,
+        slice: u32,
+        capacity: u32,
+        mut survivors: DisjointSlice<u32>,
+        mut anchors: DisjointSlice<u64>,
+    ) {
+        // One slot per lane and row of every warp in the block, for the
+        // positions a warp collects in this kernel.
+        static mut FOUND: SharedArray<u32, { NUM_WARPS * (WARP_SIZE * JOIN_ROWS) as usize }> =
+            SharedArray::UNINIT;
+
+        let tid = thread::threadIdx_x();
+        let lane = tid % WARP_SIZE;
+        let w = tid / WARP_SIZE;
+        let first = begin
+            + (thread::blockIdx_x() * thread::blockDim_x() / WARP_SIZE + w) as u64 * slice as u64;
+        if first >= end {
+            return;
+        }
+        let mut left = if end - first < slice as u64 {
+            (end - first) as u32
+        } else {
+            slice
+        };
+        let column = w * WARP_SIZE * JOIN_ROWS + lane;
+        let free_bases = free.count_ones();
+        let care = seed_size - free_bases;
+
+        // The word of the first round: the first one whose work ends past it.
+        let (mut word, mut hi) = (0u32, work.len() as u32);
+        while word < hi {
+            let mid = word + (hi - word) / 2;
+            if work[mid as usize] > first {
+                hi = mid;
+            } else {
+                word = mid + 1;
+            }
+        }
+        let mut into = first - if word > 0 { work[word as usize - 1] } else { 0 };
+
+        // Lane 0 looks up the query list of the word itself, lane `l` that of
+        // the word with a transition at the `l`-th position that admits one.
+        let mine = lane <= variants.count_ones();
+        let mut flip = 0u32;
+        if mine && lane > 0 {
+            let mut m = variants;
+            let mut l = lane;
+            while l > 1 {
+                m &= m - 1;
+                l -= 1;
+            }
+            flip = 2 << (2 * m.trailing_zeros());
+        }
+        // SAFETY: the counter is the slice's one word.
+        let counter = unsafe { survivors.get_unchecked_mut(0) as *mut u32 };
+        let mut held = 0u32;
+
+        while left > 0 {
+            // `left` rounds are still inside the launch's work, so there is a
+            // word with work from here on.
+            let list = if word > 0 {
+                ref_ends[word as usize - 1]
+            } else {
+                0
+            };
+            let len = ref_ends[word as usize] - list;
+            if len == 0 {
+                word += 1;
+                continue;
+            }
+            let (mut a, mut count) = (0u32, 0u32);
+            if mine {
+                let v = (word ^ flip) as usize;
+                a = qry_starts[v];
+                count = qry_starts[v + 1] - a;
+            }
+            let score =
+                proof::care_score(word, flip, care, weak, strong) + free_bases as i32 * rule.um;
+            let mut sum = count;
+            let mut off = 1;
+            while off < WARP_SIZE {
+                let up = warp::shuffle_up_sync(FULL_MASK, sum, off);
+                if lane >= off {
+                    sum += up;
+                }
+                off <<= 1;
+            }
+            let all = warp::shuffle_sync(FULL_MASK, sum, WARP_SIZE - 1);
+            // A lane without a list is never an owner.
+            let before = if mine { sum - count } else { u32::MAX };
+            // Entry `h` of the lists laid end to end, owned by lane `v`, is
+            // entry `key_v + h` of the query's table.
+            let key = a.wrapping_sub(before);
+
+            // Where the slice enters the first word's work.
+            let (mut tile, mut skip) = (0u32, 0u32);
+            if into > 0 {
+                tile = (into / len as u64) as u32;
+                skip = (into % len as u64) as u32;
+                into = 0;
+            }
+            let tiles = all.div_ceil(WARP_SIZE);
+            while tile < tiles && left > 0 {
+                let h = tile * WARP_SIZE + lane;
+                let v = run_owner_lane(before, h);
+                let entry = warp::shuffle_sync(FULL_MASK, key, v).wrapping_add(h);
+                let seed_best = warp::shuffle_sync(FULL_MASK, score as u32, v) as i32;
+                let limits = proof::Limits {
+                    seed_best,
+                    // Every list but the word's own has a transition in it.
+                    seed_sum: if v == 0 {
+                        seed_best
+                    } else {
+                        seed_best + rule.um - rule.mismatch
+                    },
+                    open,
+                    keep,
+                };
+                let live = h < all;
+                let mut q_loc = 0u32;
+                let (mut q_inner, mut q_outer) = (Pair { a: 0, b: 0 }, Pair { a: 0, b: 0 });
+                if live {
+                    // SAFETY: `h` is below the lists' total, so `entry` is one
+                    // of its owner's; the three tables are of equal length.
+                    unsafe {
+                        q_loc = *qry_pos.get_unchecked(entry as usize) + seed_size;
+                        q_inner = *qry_inner.get_unchecked(entry as usize);
+                        q_outer = *qry_outer.get_unchecked(entry as usize);
+                    }
+                }
+                let rest = len - skip;
+                let rounds = if left < rest { left } else { rest };
+                left -= rounds;
+                let mut at = list + skip;
+                let stop = at + rounds;
+                let mut rows = 0u32;
+                // SAFETY (the block): `at..stop` lies in the word's reference
+                // list, and both pairs' tables are as long as the position
+                // table. A lane's rows stay below `JOIN_ROWS`: at most two are
+                // added before the warp looks.
+                unsafe {
+                    macro_rules! test {
+                        ($at:expr, $x:expr, $y:expr) => {
+                            let (x, y) = ($x.xor(q_inner), $y.xor(q_outer));
+                            if live & proof::undecided::<true>(x, y, &rule, &limits) {
+                                FOUND[(column + rows * WARP_SIZE) as usize] = $at;
+                                rows += 1;
+                            }
+                        };
+                    }
+                    while at < stop {
+                        if stop - at >= 2 {
+                            let x0 = *inner.get_unchecked(at as usize);
+                            let x1 = *inner.get_unchecked(at as usize + 1);
+                            let y0 = *outer.get_unchecked(at as usize);
+                            let y1 = *outer.get_unchecked(at as usize + 1);
+                            test!(at, x0, y0);
+                            test!(at + 1, x1, y1);
+                            at += 2;
+                        } else {
+                            let x = *inner.get_unchecked(at as usize);
+                            let y = *outer.get_unchecked(at as usize);
+                            test!(at, x, y);
+                            at += 1;
+                        }
+                        // Collect when the next two might not fit, and at the
+                        // end of the tile, whose query entries then go.
+                        if warp::ballot_sync(
+                            FULL_MASK,
+                            rows > JOIN_ROWS - 2 || (at >= stop && rows > 0),
+                        ) == 0
+                        {
+                            continue;
+                        }
+                        // Make every lane's rows visible to the lanes that read
+                        // them.
+                        warp::sync_mask(FULL_MASK);
+                        let mut sum = rows;
+                        let mut off = 1;
+                        while off < WARP_SIZE {
+                            let up = warp::shuffle_up_sync(FULL_MASK, sum, off);
+                            if lane >= off {
+                                sum += up;
+                            }
+                            off <<= 1;
+                        }
+                        let n = warp::shuffle_sync(FULL_MASK, sum, WARP_SIZE - 1);
+                        let before = sum - rows;
+                        let mut i = lane;
+                        while i - lane < n {
+                            let o = run_owner_lane(before, i);
+                            let row = i.wrapping_sub(warp::shuffle_sync(FULL_MASK, before, o));
+                            let q = warp::shuffle_sync(FULL_MASK, q_loc, o);
+                            let mut e = 0u32;
+                            if i < n {
+                                e = FOUND[(column - lane + o + row * WARP_SIZE) as usize];
+                            }
+                            // What the owner of the hit holds of its query
+                            // entry, and the hit's reference entry again.
+                            let own_inner = shuffle_pair(q_inner, o);
+                            let own_outer = shuffle_pair(q_outer, o);
+                            let of_seed =
+                                |s: i32| warp::shuffle_sync(FULL_MASK, s as u32, o) as i32;
+                            let limits = proof::Limits {
+                                seed_best: of_seed(limits.seed_best),
+                                seed_sum: of_seed(limits.seed_sum),
+                                open,
+                                keep,
+                            };
+                            let mut maybe = false;
+                            if i < n {
+                                let x = *inner.get_unchecked(e as usize);
+                                let y = *outer.get_unchecked(e as usize);
+                                maybe = proof::still_undecided(
+                                    x.xor(own_inner),
+                                    y.xor(own_outer),
+                                    own_inner,
+                                    own_outer,
+                                    &rule,
+                                    &limits,
+                                );
+                            }
+                            let mask = warp::ballot_sync(FULL_MASK, maybe);
+                            // With a mask of 0 the held ones would be written out.
+                            if mask != 0 {
+                                held = context_keep(
+                                    w,
+                                    lane,
+                                    held,
+                                    mask,
+                                    e,
+                                    q,
+                                    pos_table,
+                                    seed_size,
+                                    capacity,
+                                    counter,
+                                    &mut anchors,
+                                );
+                            }
+                            i += WARP_SIZE;
+                        }
+                        // And every read done before the rows are written again.
+                        warp::sync_mask(FULL_MASK);
+                        rows = 0;
+                    }
+                }
+                skip = 0;
+                tile += 1;
+            }
+            word += 1;
+        }
+        if held != 0 {
+            // SAFETY: as above.
+            unsafe {
+                context_keep(
+                    w,
+                    lane,
+                    held,
+                    0,
+                    0,
+                    0,
+                    pos_table,
+                    seed_size,
+                    capacity,
+                    counter,
+                    &mut anchors,
+                );
+            }
+        }
+    }
+
+    /// Adds to `n` the bits that the warp's rows `a` and columns `b`
+    /// have in common (`gpu::matrix`), by the card's instruction unless `SOFT`.
+    /// Every lane of the warp must call it.
+    #[cfg(feature = "join-matrix")]
+    #[inline(always)]
+    fn in_common<const SOFT: bool>(lane: u32, n: [i32; 4], a: [u32; 2], b: u32) -> [i32; 4] {
+        #[cfg(feature = "join-matrix-native")]
+        if !SOFT {
+            // SAFETY: the warp is whole here, and each lane has the pieces that
+            // `matrix::place` says.
+            return unsafe { wmma::mma_m16n8k128_s32_b1_and_popc(n, a, b) };
+        }
+        let mut n = n;
+        let mut q = 0;
+        while q < 4 {
+            let (row, column) = ((lane & !3) + q, 8 * (lane & 3) + q);
+            let a0 = warp::shuffle_sync(FULL_MASK, a[0], row);
+            let a1 = warp::shuffle_sync(FULL_MASK, a[1], row);
+            let b0 = warp::shuffle_sync(FULL_MASK, b, column);
+            let b1 = warp::shuffle_sync(FULL_MASK, b, column + 4);
+            n[0] += (a0 & b0).count_ones() as i32;
+            n[1] += (a0 & b1).count_ones() as i32;
+            n[2] += (a1 & b0).count_ones() as i32;
+            n[3] += (a1 & b1).count_ones() as i32;
+            q += 1;
+        }
+        n
+    }
+
+    /// Takes `k` from each of `n`, 16 at most, but never goes below
+    /// the lowest number; by a product of bytes unless `SOFT`. Every lane of the
+    /// warp must call it.
+    #[cfg(feature = "join-matrix")]
+    #[inline(always)]
+    fn less<const SOFT: bool>(lane: u32, n: [i32; 4], k: u32) -> [i32; 4] {
+        #[cfg(feature = "join-matrix-native")]
+        if !SOFT {
+            // Rows of 16 times -1 and columns of `k` ones.
+            let [mut n0, mut n1, mut n2, mut n3] = n;
+            let ones = matrix::ones(lane, k);
+            // SAFETY: the warp is whole here; registers alone are used.
+            unsafe {
+                ptx_asm!(
+                    "mma.sync.aligned.m16n8k16.row.col.satfinite.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};",
+                    inout("+r") n0,
+                    inout("+r") n1,
+                    inout("+r") n2,
+                    inout("+r") n3,
+                    in("r") !0u32,
+                    in("r") !0u32,
+                    in("r") ones,
+                    options(register_only),
+                );
+            }
+            return [n0, n1, n2, n3];
+        }
+        let _ = lane;
+        let down = |n: i32| {
+            if n < i32::MIN + k as i32 {
+                i32::MIN
+            } else {
+                n - k as i32
+            }
+        };
+        [down(n[0]), down(n[1]), down(n[2]), down(n[3])]
+    }
+
+    /// [`proof_join_two`] with the first test as matrix products
+    /// (`gpu::matrix`): eight reference entries against 32 query entries at a
+    /// time. A lane holds a quarter of the vectors of four query entries while
+    /// their tile lasts, and of one reference entry for a batch. One warp to a
+    /// block.
+    ///
+    /// `SOFT` does what the products do without the instructions, for a device
+    /// that lacks them.
+    #[cfg(feature = "join-matrix")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn matrix_join<const SOFT: bool>(
+        ref_ends: &[u32],
+        pos_table: &[u32],
+        inner: &[Pair],
+        outer: &[Pair],
+        qry_starts: &[u32],
+        qry_pos: &[u32],
+        qry_inner: &[Pair],
+        qry_outer: &[Pair],
+        work: &[u64],
+        variants: u32,
+        seed_size: u32,
+        free: u32,
+        rule: proof::Rule,
+        gains: matrix::Gains,
+        weak: i32,
+        strong: i32,
+        open: i32,
+        keep: i32,
+        begin: u64,
+        end: u64,
+        slice: u32,
+        capacity: u32,
+        mut survivors: DisjointSlice<u32>,
+        mut anchors: DisjointSlice<u64>,
+    ) {
+        // The tile's query entries, and the best score of each one's seed, twice,
+        // and 1 more if the seed has a transition in it.
+        static mut TILE: SharedArray<u32, { 2 * WARP_SIZE as usize }> = SharedArray::UNINIT;
+        // Hits that the first test leaves: the reference entry, the query entry
+        // and the seed's score as above. Fewer than 32 wait, and a lane adds
+        // `MOST` at most before they are looked at.
+        const MOST: u32 = 8;
+        const FIELD: u32 = (MOST + 1) * WARP_SIZE;
+        static mut WAITING: SharedArray<u32, { 27 * WARP_SIZE as usize }> = SharedArray::UNINIT;
+        const _: () = assert!(3 * FIELD == 27 * WARP_SIZE);
+
+        let lane = thread::threadIdx_x() % WARP_SIZE;
+        let first = begin + thread::blockIdx_x() as u64 * slice as u64;
+        if first >= end {
+            return;
+        }
+        let mut left = if end - first < slice as u64 {
+            (end - first) as u32
+        } else {
+            slice
+        };
+        let free_bases = free.count_ones();
+        let care = seed_size - free_bases;
+        let transition = rule.um - rule.mismatch;
+        let piece = matrix::Piece::of(lane);
+
+        // The word of the first round: the first one whose work ends past it.
+        let (mut word, mut hi) = (0u32, work.len() as u32);
+        while word < hi {
+            let mid = word + (hi - word) / 2;
+            if work[mid as usize] > first {
+                hi = mid;
+            } else {
+                word = mid + 1;
+            }
+        }
+        let mut into = first - if word > 0 { work[word as usize - 1] } else { 0 };
+
+        // Lane 0 looks up the query list of the word itself, lane `l` that of
+        // the word with a transition at the `l`-th position that admits one.
+        let mine = lane <= variants.count_ones();
+        let mut flip = 0u32;
+        if mine && lane > 0 {
+            let mut m = variants;
+            let mut l = lane;
+            while l > 1 {
+                m &= m - 1;
+                l -= 1;
+            }
+            flip = 2 << (2 * m.trailing_zeros());
+        }
+        // SAFETY: the counter is the slice's one word.
+        let counter = unsafe { survivors.get_unchecked_mut(0) as *mut u32 };
+        let (mut waiting, mut held) = (0u32, 0u32);
+
+        while left > 0 {
+            // `left` rounds are still inside the launch's work, so there is a
+            // word with work from here on.
+            let list = if word > 0 {
+                ref_ends[word as usize - 1]
+            } else {
+                0
+            };
+            let len = ref_ends[word as usize] - list;
+            if len == 0 {
+                word += 1;
+                continue;
+            }
+            let (mut a, mut count) = (0u32, 0u32);
+            if mine {
+                let v = (word ^ flip) as usize;
+                a = qry_starts[v];
+                count = qry_starts[v + 1] - a;
+            }
+            let seed = proof::care_score(word, flip, care, weak, strong);
+            let short = gains.short_of(if lane == 0 { seed } else { seed + transition }, keep);
+            let score = 2 * (seed + free_bases as i32 * rule.um) + (lane > 0) as i32;
+            let mut sum = count;
+            let mut off = 1;
+            while off < WARP_SIZE {
+                let up = warp::shuffle_up_sync(FULL_MASK, sum, off);
+                if lane >= off {
+                    sum += up;
+                }
+                off <<= 1;
+            }
+            let all = warp::shuffle_sync(FULL_MASK, sum, WARP_SIZE - 1);
+            // A lane without a list is never an owner.
+            let before = if mine { sum - count } else { u32::MAX };
+            // Entry `h` of the lists laid end to end, owned by lane `v`, is
+            // entry `key_v + h` of the query's table.
+            let key = a.wrapping_sub(before);
+
+            // Where the slice enters the first word's work.
+            let (mut tile, mut skip) = (0u32, 0u32);
+            if into > 0 {
+                tile = (into / len as u64) as u32;
+                skip = (into % len as u64) as u32;
+                into = 0;
+            }
+            let tiles = all.div_ceil(WARP_SIZE);
+            while tile < tiles && left > 0 {
+                let h = tile * WARP_SIZE + lane;
+                let v = run_owner_lane(before, h);
+                let mut entry = warp::shuffle_sync(FULL_MASK, key, v).wrapping_add(h);
+                let score = warp::shuffle_sync(FULL_MASK, score as u32, v);
+                let mut short = warp::shuffle_sync(FULL_MASK, short as u32, v);
+                // What is past the lists' end reads what the first one does, but
+                // has no base in common with anything: both of its sides have
+                // ended (`Gains::new`) and it lacks a point to the threshold.
+                let one = warp::shuffle_sync(FULL_MASK, entry, 0);
+                if h >= all {
+                    entry = one;
+                    short = !0;
+                }
+                // SAFETY: a lane writes its own two places.
+                unsafe {
+                    TILE[lane as usize] = entry;
+                    TILE[(lane + WARP_SIZE) as usize] = score;
+                }
+                // Make them visible to the lanes that read them.
+                warp::sync_mask(FULL_MASK);
+                macro_rules! own {
+                    ($k:expr) => {{
+                        let from = (lane >> 2) + 8 * $k;
+                        let e = warp::shuffle_sync(FULL_MASK, entry, from) as usize;
+                        // SAFETY: an entry of one of the lists; the tables are of
+                        // equal length.
+                        let (x, y) =
+                            unsafe { (*qry_inner.get_unchecked(e), *qry_outer.get_unchecked(e)) };
+                        let some = tile * WARP_SIZE + from < all;
+                        (
+                            matrix::own(some, x, y, gains.left, gains.right, piece),
+                            warp::shuffle_sync(FULL_MASK, short, from) as i32,
+                        )
+                    }};
+                }
+                let (q0, s0) = own!(0);
+                let (q1, s1) = own!(1);
+                let (q2, s2) = own!(2);
+                let (q3, s3) = own!(3);
+
+                let rest = len - skip;
+                let rounds = if left < rest { left } else { rest };
+                left -= rounds;
+                let mut at = list + skip;
+                let stop = at + rounds;
+                // SAFETY (the block): `at..stop` lies in the word's reference
+                // list, and both pairs' tables are as long as the position
+                // table. `waiting` stays below 32 between rounds.
+                unsafe {
+                    while at < stop {
+                        let from = at;
+                        let mut proven = 0u32;
+                        loop {
+                            let row = at + (lane >> 2);
+                            let row = if row < stop { row } else { stop - 1 } as usize;
+                            let b = matrix::vectors(
+                                *inner.get_unchecked(row),
+                                *outer.get_unchecked(row),
+                                gains.left,
+                                piece,
+                            );
+                            macro_rules! product {
+                                ($a0:ident, $s0:ident, $a1:ident, $s1:ident) => {
+                                    let n = matrix::decided(
+                                        &gains,
+                                        [$s0, $s0, $s1, $s1],
+                                        |n, i| in_common::<SOFT>(lane, n, [$a0[i], $a1[i]], b[i]),
+                                        |n, k| less::<SOFT>(lane, n, k),
+                                    );
+                                    proven = context::funnel(n[0] as u32, proven, 31);
+                                    proven = context::funnel(n[1] as u32, proven, 31);
+                                    proven = context::funnel(n[2] as u32, proven, 31);
+                                    proven = context::funnel(n[3] as u32, proven, 31);
+                                };
+                            }
+                            product!(q0, s0, q1, s1);
+                            product!(q2, s2, q3, s3);
+                            at += matrix::BATCH;
+                            if at >= stop || at - from == 4 * matrix::BATCH {
+                                break;
+                            }
+                        }
+                        // The answers from the highest bit on; those of entries
+                        // past the list's end are none.
+                        let mut maybe = !proven;
+                        if at > stop {
+                            maybe &= !0xFF | matrix::within(lane, stop + matrix::BATCH - at);
+                        }
+                        maybe <<= 32 - (at - from);
+                        let last = left == 0 && at >= stop;
+                        loop {
+                            // Every lane adds its next hits, after those of the
+                            // lanes below it.
+                            let mine = maybe.count_ones();
+                            let mine = if mine < MOST { mine } else { MOST };
+                            let mut to = mine;
+                            let mut off = 1;
+                            while off < WARP_SIZE {
+                                let up = warp::shuffle_up_sync(FULL_MASK, to, off);
+                                if lane >= off {
+                                    to += up;
+                                }
+                                off <<= 1;
+                            }
+                            let all = warp::shuffle_sync(FULL_MASK, to, WARP_SIZE - 1);
+                            let mut to = waiting + to;
+                            let end = to - mine;
+                            while to > end {
+                                to -= 1;
+                                let i = maybe.leading_zeros();
+                                maybe ^= 0x8000_0000 >> i;
+                                let (slot, column) = matrix::place(lane, i & 7);
+                                WAITING[to as usize] = from + (i & !7) + column;
+                                WAITING[(to + FIELD) as usize] = TILE[slot as usize];
+                                WAITING[(to + 2 * FIELD) as usize] =
+                                    TILE[(slot + WARP_SIZE) as usize];
+                            }
+                            waiting += all;
+                            let more = warp::any_sync(FULL_MASK, maybe != 0);
+                            // Make every lane's hits visible to the lanes that
+                            // read them.
+                            warp::sync_mask(FULL_MASK);
+                            while waiting >= WARP_SIZE || (last && !more && waiting > 0) {
+                                let n = if waiting < WARP_SIZE {
+                                    waiting
+                                } else {
+                                    WARP_SIZE
+                                };
+                                waiting -= n;
+                                let (mut e, mut q, mut kept) = (0u32, 0u32, false);
+                                if lane < n {
+                                    let from = waiting + lane;
+                                    e = WAITING[from as usize];
+                                    let entry = WAITING[(from + FIELD) as usize] as usize;
+                                    let score = WAITING[(from + 2 * FIELD) as usize] as i32;
+                                    let seed_best = score >> 1;
+                                    let limits = proof::Limits {
+                                        seed_best,
+                                        seed_sum: if score & 1 == 0 {
+                                            seed_best
+                                        } else {
+                                            seed_best + transition
+                                        },
+                                        open,
+                                        keep,
+                                    };
+                                    let own_inner = *qry_inner.get_unchecked(entry);
+                                    let own_outer = *qry_outer.get_unchecked(entry);
+                                    let x = *inner.get_unchecked(e as usize);
+                                    let y = *outer.get_unchecked(e as usize);
+                                    kept = proof::still_undecided(
+                                        x.xor(own_inner),
+                                        y.xor(own_outer),
+                                        own_inner,
+                                        own_outer,
+                                        &rule,
+                                        &limits,
+                                    );
+                                    if kept {
+                                        q = *qry_pos.get_unchecked(entry) + seed_size;
+                                    }
+                                }
+                                // With a mask of 0 the held ones would be written
+                                // out. The ballot also ends every read of what
+                                // waits before others are written in its place.
+                                let mask = warp::ballot_sync(FULL_MASK, kept);
+                                warp::sync_mask(FULL_MASK);
+                                if mask != 0 {
+                                    held = context_keep(
+                                        0,
+                                        lane,
+                                        held,
+                                        mask,
+                                        e,
+                                        q,
+                                        pos_table,
+                                        seed_size,
+                                        capacity,
+                                        counter,
+                                        &mut anchors,
+                                    );
+                                }
+                            }
+                            if !more {
+                                break;
+                            }
+                        }
+                    }
+                }
+                skip = 0;
+                tile += 1;
+            }
+            word += 1;
+        }
+        if held != 0 {
+            // SAFETY: as above.
+            unsafe {
+                context_keep(
+                    0,
+                    lane,
+                    held,
+                    0,
+                    0,
+                    0,
+                    pos_table,
+                    seed_size,
+                    capacity,
+                    counter,
+                    &mut anchors,
+                );
+            }
+        }
+    }
+
+    /// [`matrix_join`] with the card's instructions. The bound leaves it 168
+    /// registers instead of 182: 12 warps of an A100's SM and not 11 (`launch_bounds`).
+    #[cfg(feature = "join-matrix-native")]
+    #[kernel]
+    #[launch_bounds(32, 12)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn proof_join_matrix(
+        ref_ends: &[u32],
+        pos_table: &[u32],
+        inner: &[Pair],
+        outer: &[Pair],
+        qry_starts: &[u32],
+        qry_pos: &[u32],
+        qry_inner: &[Pair],
+        qry_outer: &[Pair],
+        work: &[u64],
+        variants: u32,
+        seed_size: u32,
+        free: u32,
+        rule: proof::Rule,
+        gains: matrix::Gains,
+        weak: i32,
+        strong: i32,
+        open: i32,
+        keep: i32,
+        begin: u64,
+        end: u64,
+        slice: u32,
+        capacity: u32,
+        survivors: DisjointSlice<u32>,
+        anchors: DisjointSlice<u64>,
+    ) {
+        matrix_join::<false>(
+            ref_ends, pos_table, inner, outer, qry_starts, qry_pos, qry_inner, qry_outer, work,
+            variants, seed_size, free, rule, gains, weak, strong, open, keep, begin, end, slice,
+            capacity, survivors, anchors,
+        );
+    }
+
+    /// [`matrix_join`] without them.
+    #[cfg(feature = "join-matrix")]
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    pub fn proof_join_matrix_soft(
+        ref_ends: &[u32],
+        pos_table: &[u32],
+        inner: &[Pair],
+        outer: &[Pair],
+        qry_starts: &[u32],
+        qry_pos: &[u32],
+        qry_inner: &[Pair],
+        qry_outer: &[Pair],
+        work: &[u64],
+        variants: u32,
+        seed_size: u32,
+        free: u32,
+        rule: proof::Rule,
+        gains: matrix::Gains,
+        weak: i32,
+        strong: i32,
+        open: i32,
+        keep: i32,
+        begin: u64,
+        end: u64,
+        slice: u32,
+        capacity: u32,
+        survivors: DisjointSlice<u32>,
+        anchors: DisjointSlice<u64>,
+    ) {
+        matrix_join::<true>(
+            ref_ends, pos_table, inner, outer, qry_starts, qry_pos, qry_inner, qry_outer, work,
+            variants, seed_size, free, rule, gains, weak, strong, open, keep, begin, end, slice,
+            capacity, survivors, anchors,
+        );
+    }
+
+    /// Appends `n` of the anchors that passed the gate (`ids`, from
+    /// the one at `from` on) to a strand's list, from place `at` on.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[kernel]
+    pub fn join_gather(
+        ids: &[u32],
+        anchors: &[u64],
+        from: u32,
+        n: u32,
+        at: u32,
+        mut out: DisjointSlice<u64>,
+    ) {
+        let stride = thread::blockDim_x() * thread::gridDim_x();
+        let mut i = thread::blockDim_x() * thread::blockIdx_x() + thread::threadIdx_x();
+        while i < n {
+            // SAFETY: an id is an anchor of the launch, and the host has made
+            // sure of `at + n` places.
+            unsafe {
+                let id = *ids.get_unchecked((from + i) as usize);
+                *out.get_unchecked_mut((at + i) as usize) = *anchors.get_unchecked(id as usize);
+            }
+            i += stride;
+        }
+    }
+
+    /// Takes back the repeat mark ([`emit_bits_runs`]) of every
+    /// anchor whose seed is the first of a query chunk: its neighbour's HSP
+    /// belongs to the chunk before, and this chunk needs its own. The first
+    /// `n_starts` entries of `starts` are the chunks' starts, ascending; behind
+    /// them the buffer may hold those of an earlier strand.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[kernel]
+    pub fn join_cut_runs(
+        anchors: &[u64],
+        n: u32,
+        seed_size: u32,
+        starts: &[u32],
+        n_starts: u32,
+        mut repeat: DisjointSlice<u8>,
+    ) {
+        let stride = thread::blockDim_x() * thread::gridDim_x();
+        let mut i = thread::blockDim_x() * thread::blockIdx_x() + thread::threadIdx_x();
+        while i < n {
+            // SAFETY: both arrays have `n` places.
+            unsafe {
+                if *repeat.get_unchecked_mut(i as usize) != 0 {
+                    let at = (*anchors.get_unchecked(i as usize) >> 32) as u32 - seed_size;
+                    let (mut lo, mut hi) = (0u32, n_starts);
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if starts[mid as usize] < at {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    if lo < n_starts && starts[lo as usize] == at {
+                        *repeat.get_unchecked_mut(i as usize) = 0;
+                    }
+                }
+            }
+            i += stride;
+        }
+    }
+
+    /// The query position of the seed behind every HSP that
+    /// [`compress_output`] keeps, in the same places.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[kernel]
+    pub fn join_seed_positions(
+        done: &[u32],
+        anchors: &[u64],
+        n: u32,
+        seed_size: u32,
+        mut out: DisjointSlice<u32>,
+    ) {
+        let stride = thread::blockDim_x() * thread::gridDim_x();
+        let mut i = thread::blockDim_x() * thread::blockIdx_x() + thread::threadIdx_x();
+        while i < n {
+            let index = done[i as usize];
+            let before = if i > 0 { done[i as usize - 1] } else { 0 };
+            if index > before {
+                // SAFETY: `index` counts the kept HSPs up to this one, so it is
+                // at most their number, the length of `out`.
+                unsafe {
+                    *out.get_unchecked_mut(index as usize - 1) =
+                        (*anchors.get_unchecked(i as usize) >> 32) as u32 - seed_size;
+                }
+            }
+            i += stride;
         }
     }
 

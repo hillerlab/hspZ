@@ -157,6 +157,43 @@ pub fn dedup_and_order_with(hsps: &mut Vec<SegmentPair>, threads: usize) {
     dedup_par(hsps, threads, PAR_MIN)
 }
 
+/// [`dedup_and_order_with`] for many chunks at once, each on its own.
+/// Small chunks share the threads between them; one of [`PAR_MIN`] HSPs or more
+/// gets them all, after the others.
+#[cfg(any(
+    test,
+    all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    )
+))]
+pub fn dedup_and_order_all(
+    mut chunks: Vec<Vec<SegmentPair>>,
+    threads: usize,
+) -> Vec<Vec<SegmentPair>> {
+    let (large, small): (Vec<_>, Vec<_>) = chunks.iter_mut().partition(|c| c.len() >= PAR_MIN);
+    let next = std::sync::Mutex::new(small.into_iter());
+    std::thread::scope(|scope| {
+        for _ in 0..threads.max(1) {
+            scope.spawn(|| {
+                loop {
+                    // The lock is held for the step alone.
+                    let chunk = next.lock().expect("a settling thread panicked").next();
+                    match chunk {
+                        Some(chunk) => dedup_and_order_with(chunk, 1),
+                        None => return,
+                    }
+                }
+            });
+        }
+    });
+    for chunk in large {
+        dedup_and_order_with(chunk, threads);
+    }
+    chunks
+}
+
 fn dedup_par(hsps: &mut Vec<SegmentPair>, threads: usize, min: usize) {
     if threads < 2 || hsps.len() < min.max(2) {
         return dedup_and_order(hsps, None);
@@ -410,7 +447,8 @@ pub fn render_records(recs: &[Record], r_chrs: &[Chr], q_chrs: &[Chr], strand: c
 /// hash the output without touching the filesystem.
 ///
 /// # Example
-/// ```
+/// (The item is private to the crate, so this is not run as a doctest.)
+/// ```ignore
 /// let empty = render_segments(&[], &[], &[], '+');
 /// assert_eq!(empty, "");
 /// ```
@@ -554,6 +592,29 @@ mod tests {
         let mut got = distinct;
         dedup_par(&mut got, 8, 0);
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn many_chunks_at_once_are_each_on_their_own() {
+        // Empty ones, small ones and two that go through the threaded sort.
+        let sizes = [0, 1, 5000, 0, PAR_MIN + 77, 12, 300, PAR_MIN, 9000];
+        let chunks: Vec<Vec<SegmentPair>> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| mixed_chunk(n, i as u64 * 7 + 3))
+            .collect();
+        let want: Vec<Vec<SegmentPair>> = chunks
+            .iter()
+            .map(|c| {
+                let mut c = c.clone();
+                dedup_and_order(&mut c, None);
+                c
+            })
+            .collect();
+        for threads in [1, 3, 16] {
+            assert_eq!(dedup_and_order_all(chunks.clone(), threads), want);
+        }
+        assert!(dedup_and_order_all(Vec::new(), 4).is_empty());
     }
 
     /// Round 128: `par_sort` gives the sorted vector in both orders, with

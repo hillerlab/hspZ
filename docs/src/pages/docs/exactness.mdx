@@ -25,6 +25,21 @@ n` or `iupac`, an `--xdrop` of 1000 or more with default scoring, IUPAC codes
 other than N in the query, or a custom matrix whose mismatches do not drift
 downward. `HSPZ_GATE_SIEVE=0` scores every anchor exactly.
 
+The lossless join of 0.2.0 is not a knob in this sense either. It finds the seed hits by joining the two
+sequences' seed lists and drops a hit only when an upper bound on its extension's score, taken from bases
+stored beside both lists, is below the threshold; and it ends every chunk where a run without it ends it.
+The bytes are those of a run without it (whole hg38 × mm39 on an A100: the same 3,864 files). A `run` uses
+it by itself wherever its proof holds and its tables fit the device. Where they do not, it says so in one
+line on standard error (`hspz lossless join: not used ...`) and takes the path without it, which writes the
+same files: with `--index`, `--paired`, `--cpu-only`, `--hit-stats` or `--dump-raw`; a seed of more than 32
+bases or 15 care positions; an `--xdrop` outside 0 to 1,048,576; an `--hspthresh` below 0 or above 2^30;
+`--ambiguous` scores above zero; a scoring matrix its class bound cannot cover; a reference block of more
+than 4,293,918,720 bases; and, for one reference block at a time, a block whose tables do not fit the
+device beside the join's own buffers. `--no-join` never uses it. `--join` requires it: each of these cases
+is then refused by name, the first ones before any device work. `--join-merge`, `--join-windows` and
+`--join-deal` (with `--join`) decide what is on a card at once and never the bytes; a run that cannot merge
+its blocks safely says so in one line and runs them unmerged.
+
 | knob | default | why the HSP set can move |
 | --- | --- | --- |
 | `-B`, `--seq-block-size` | 500,000,000 | changes reference bins and, unless overridden, query bins |

@@ -70,7 +70,9 @@ use crate::sequence::{A_NT, C_NT, E_NT, G_NT, L_NT, N_NT, NUC, T_NT, X_NT};
 /// either side that a carried bound may ask for, without a bounds test.
 pub const PADG: u32 = 6;
 /// Words (32 bases each) every lane reads on the right and on the left.
+#[cfg(any(test, feature = "gate-sieve"))]
 pub const RIGHT_WORDS: u32 = 2;
+#[cfg(any(test, feature = "gate-sieve"))]
 pub const LEFT_WORDS: u32 = 3;
 /// The most words a side can be carried to. [`PADG`] and the 32-bit arithmetic
 /// are sized for these.
@@ -87,11 +89,13 @@ pub type Words = (u32, u32);
 /// One side's walk so far: the class-score prefix sum at the end of the last
 /// block, its running maximum, the bound `best`, and whether the side is
 /// certified (a terminal base or a certified drop was reached).
+#[cfg(any(test, feature = "gate-sieve"))]
 pub type Side = (i32, i32, i32, bool);
 /// Bases the bound reads to the right of a hit (the hit position included).
 #[cfg(feature = "gate-sieve")]
 pub const RIGHT: u32 = 64;
 /// Bases the bound reads to the left of a hit.
+#[cfg(any(test, feature = "gate-sieve"))]
 pub const LEFT: u32 = 96;
 /// 2-bit code every reference symbol outside `ACGT` is packed as. Any code is
 /// sound ([`classes`] takes the class maxima over the pairs it creates); `C`
@@ -279,6 +283,7 @@ pub fn pack(enc: &[u8], fill: u32) -> (Vec<u64>, Vec<u32>) {
 
 /// The low word of `hi:lo >> s`, for `s` in `0..32`.
 #[inline(always)]
+#[cfg(any(test, feature = "gate-sieve"))]
 pub fn funnel(lo: u32, hi: u32, s: u32) -> u32 {
     (((lo as u64) | ((hi as u64) << 32)) >> s) as u32
 }
@@ -286,6 +291,7 @@ pub fn funnel(lo: u32, hi: u32, s: u32) -> u32 {
 /// Mismatch and transition planes of one reference group against the query
 /// group that the hit's diagonal lays over it.
 #[inline(always)]
+#[cfg(any(test, feature = "gate-sieve"))]
 fn planes(r: u64, qp: u64, qn: u64, qs: u32) -> (u32, u32) {
     let qh = funnel(qp as u32, qn as u32, qs);
     let ql = funnel((qp >> 32) as u32, (qn >> 32) as u32, qs);
@@ -296,6 +302,7 @@ fn planes(r: u64, qp: u64, qn: u64, qs: u32) -> (u32, u32) {
 
 /// The valid plane over the same group, from the query's mask plane.
 #[inline(always)]
+#[cfg(any(test, feature = "gate-sieve"))]
 fn valid(bp: u32, bn: u32, qs: u32) -> u32 {
     !funnel(bp, bn, qs)
 }
@@ -304,6 +311,7 @@ fn valid(bp: u32, bn: u32, qs: u32) -> u32 {
 /// transitions `t` among the bases that count.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "gate-sieve"))]
 fn block(
     st: Side,
     mv: u32,
@@ -343,6 +351,7 @@ fn block(
 /// Without it every base counts and only a drop certifies.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "gate-sieve"))]
 fn word(
     st: Side,
     mm: u32,
@@ -376,6 +385,7 @@ fn word(
 /// top byte down and the word is left as it is.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "gate-sieve"))]
 fn word_left(
     st: Side,
     mm: u32,
@@ -420,6 +430,7 @@ fn word_left(
 /// `qry_pk` must be readable for seven elements, and `qry_bad` too if `masked`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "gate-sieve"))]
 pub unsafe fn bound_words(
     r0: u64,
     r1: u64,
@@ -556,6 +567,7 @@ pub unsafe fn bound_words(
 /// `q..=q + 2`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "gate-sieve"))]
 unsafe fn stream(
     ref_pk: *const u64,
     qry_pk: *const u64,
@@ -594,6 +606,7 @@ unsafe fn stream(
 /// [`RIGHT_WORDS_MAX`].
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "gate-sieve"))]
 pub unsafe fn right_word(
     ref_pk: *const u64,
     qry_pk: *const u64,
@@ -626,6 +639,7 @@ pub unsafe fn right_word(
 /// [`LEFT_WORDS_MAX`].
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "gate-sieve"))]
 pub unsafe fn left_word(
     ref_pk: *const u64,
     qry_pk: *const u64,
@@ -651,6 +665,7 @@ pub unsafe fn left_word(
 /// Whether a side is worth one more word: it has not certified, and the two
 /// bounds do not already send the hit to the exact gate.
 #[inline(always)]
+#[cfg(any(test, feature = "gate-sieve"))]
 pub fn carry(side: Side, other: Side, t_min: i32) -> bool {
     !side.3 && side.2.wrapping_add(other.2) < t_min
 }
@@ -659,6 +674,7 @@ pub fn carry(side: Side, other: Side, t_min: i32) -> bool {
 /// first of its seven query groups, the hit's bit inside reference group 3 and
 /// the shift between the two sequences.
 #[inline(always)]
+#[cfg(any(test, feature = "gate-sieve"))]
 pub fn locate(ref_loc: u32, query_loc: u32) -> (u32, u32, u32, u32) {
     let rb = ref_loc.wrapping_add(32 * PADG);
     let o = rb & 31;
@@ -674,6 +690,7 @@ pub fn locate(ref_loc: u32, query_loc: u32) -> (u32, u32, u32, u32) {
 /// `ref_loc` and `query_loc` (a position equal to the length is allowed).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "gate-sieve"))]
 pub unsafe fn bound_at(
     ref_pk: *const u64,
     qry_pk: *const u64,
@@ -713,6 +730,7 @@ pub unsafe fn bound_at(
 
 /// Whether the bound sends a hit to the exact gate.
 #[inline(always)]
+#[cfg(any(test, feature = "gate-sieve"))]
 pub fn passes(right: Side, left: Side, t_min: i32) -> bool {
     !right.3 || !left.3 || right.2.wrapping_add(left.2) >= t_min
 }
