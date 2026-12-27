@@ -1,32 +1,45 @@
 ---
 import BaseLayout from "../layouts/BaseLayout.astro"
+import Figure from "../components/Figure.astro"
 import { withBase } from "../lib/site"
 ---
 
 <BaseLayout>
   <main id="content">
     <section class="hero">
-      <img class="hero-logo-center" src={withBase("images/hz.png")} />
-      <br>
-      <p class="tagline">GPU-accelerated HSPs backend</p>
+      <img class="hero-logo-center" src={withBase("images/hz.png")} alt="" />
+      <h1>GPU-accelerated seed-and-filter backend</h1>
       <div class="hero-actions">
         <a class="button primary" href={withBase("docs/install/")}>Install</a>
-        <a class="button" href={withBase("docs/quick-start/")}>Quick start</a>
-        <a class="button" href={withBase("docs/algorithm/tour/")}>Algorithm</a>
+        <a class="button" href={withBase("docs/quick-start/")}>Your first run</a>
+        <a class="button" href={withBase("docs/algorithm/tour/")}>How it works</a>
       </div>
-      <p class="hero-proof">NVIDIA and AMD via ZLUDA · 1–N GPU workers · KegAlign-compatible output</p>
     </section>
 
-    <section class="overview" aria-labelledby="overview-title">
-      <span class="eyebrow">Whole-genome alignment</span>
-      <h2 id="overview-title">hspZ replaces Seed + Filter—not LASTZ.</h2>
-      <ol>
-        <li><strong>Genomes</strong><span>Softmasked FASTA, FASTA.gz, or 2bit.</span></li>
-        <li class="hspz-stage"><strong>hspZ</strong><span>Spaced seeds, X-drop, entropy, deterministic `.segments`.</span></li>
-        <li><strong>LASTZ</strong><span>Gapped extension from accepted HSPs.</span></li>
-        <li><strong>Chain</strong><span>Connect collinear local alignments.</span></li>
-        <li><strong>Net</strong><span>Select the hierarchical genome alignment.</span></li>
-      </ol>
+    <section class="overview" aria-label="Where hspZ fits">
+      <Figure name="pipeline" alt="Two genomes go into hspZ, which finds matches without gaps on a GPU. LASTZ turns them into alignments with gaps, which are then chained and netted." width={1800} height={470} />
+      <div class="prose">
+        <p>
+          hspZ is the first step of a LASTZ, chain and net pipeline. Extending the matches with gaps
+          is still LASTZ's job, and chaining and netting follow as before.
+        </p>
+        <p>
+          You'll need two genomes as FASTA, gzipped FASTA or 2bit, ideally with repeats
+          <a href={withBase("docs/glossary/#soft-masked")}>soft-masked</a>, and an NVIDIA GPU of the
+          Turing generation (a T4, for example) or newer. AMD GPUs run through ZLUDA, a layer that
+          lets CUDA programs run on them.
+        </p>
+        <p>
+          What you get back is a folder of <code>.segments</code> files with one
+          <a href={withBase("docs/glossary/#hsp")}>HSP</a> per line. Run it
+          again in the same way on the same machine and the files come out the same, byte for byte.
+          On every input we have tested they are also the files that
+          <a href={withBase("docs/glossary/#kegalign")}>KegAlign</a> writes with matching settings.
+          <a href={withBase("docs/what-hspz-does/")}>What hspZ does</a> has the longer version, and
+          <a href={withBase("docs/exactness/")}>Same output every time</a> has the conditions and the
+          one exception.
+        </p>
+      </div>
     </section>
   </main>
 </BaseLayout>

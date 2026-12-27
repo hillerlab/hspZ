@@ -2,14 +2,43 @@
 import DocsLayout from "../../../layouts/DocsLayout.astro"
 import AlgorithmJourney from "../../../components/AlgorithmJourney.astro"
 import journey from "../../../journeys/score-gate.md?raw"
+import { withBase } from "../../../lib/site"
 ---
 
-<DocsLayout title="D. Score gate" description="Reject almost every raw anchor with an exact score-only X-drop pass, then compact the rare survivors stably." wide>
-  <p>The funnel is intentionally extreme. On frozen workload A, the gate preserved the exact oracle output while avoiding full HSP materialization for nearly every hit.</p>
-  <pre aria-label="Measured score-gate funnel"><code>{`162,123,203  raw seed-hit anchors
-     27,342  score-gate survivors  (0.0169%)
-     10,680  accepted raw HSPs
-      4,248  final HSPs after host dedup`}</code></pre>
-  <p>Nearly every hit ends here, so each instruction the gate spends per hit counts. Each side's first X-drop comes from one ballot of the lanes with any drop, and its value is read from the first dropping lane (the maximum before that drop). The keep test is one integer comparison against a threshold the host computes once, chosen so that it equals KegAlign's `f32`-rounded comparison; the output stays byte-identical. Measured on an L4 against the earlier four-ballot recovery and `f32` keep (hg38 × mm39 unit 0, one GPU, four reversed arms per variant, output identical to the frozen digest): score gate −30.1%, GPU busy −26.1% and wall −25.3% with the default reference-bucketed kernel; score gate −25.9% and wall −23.4% with the plain kernel (two arms per variant). Those unit-0 arms ran with the device seeder on and the gate kernel forced per pass. On the whole genome (L4, one GPU, production defaults, one reversed pair, output identical to the frozen digest) the wall fell from 9,949 s to 7,352 s (−26.1%). On an RTX 4090 (same unit, plain kernel): score gate −24.1%, GPU busy −21.9%, wall −18.4%.</p>
+<DocsLayout title="D. The score gate" description="Nearly every seed hit is chance. The score gate finds the few that can reach the threshold, and it does so without building an HSP for the others." wide>
+  <p class="note">
+    Since 0.2.0 the <a href={withBase("docs/algorithm/join/")}>join</a> (page I) rejects most seed
+    hits before they get here and passes the rest to the score gate. The steps on this page describe
+    the score gate of a run that finds its seed hits by lookup.
+  </p>
+  <p>
+    The counts below are from one input of our benchmark of 0.0.3, before the join existed. They
+    are an example of how few seed hits become HSPs, and other genomes give other ratios. With the join, fewer hits reach the score gate, and the HSPs written are
+    the same.
+  </p>
+  <pre aria-label="Counts from seed hits to written HSPs in the benchmark of 0.0.3"><code>{`162,123,203  seed hits
+     27,342  passed the score gate  (0.0169%)
+     10,680  accepted HSPs
+      4,248  HSPs written, after duplicates were removed`}</code></pre>
+  <p>
+    Because nearly every hit ends here, every instruction per hit counts. For each side, one vote of
+    the lanes finds where the score first dropped by more than X-drop, and the best score before that
+    drop is read from one lane. The decision to keep a hit is one comparison of whole numbers against
+    a threshold that the host works out once, chosen so that it decides exactly as KegAlign's
+    comparison in single precision does.
+  </p>
+  <p>
+    This form of the gate came with 0.0.4. We measured it against the form before it, which found
+    each drop with four votes and compared in single precision, and the output was identical. All
+    of these times are from long before the join. On an L4, for work unit 0 of hg38 × mm39
+    and with the default kernel, which sorts by reference window, the score gate took 30.1% less
+    time, the GPU was busy 26.1% less, and the run was 25.3% shorter (four runs per version, in
+    reversed pairs). With the plain kernel the score gate took 25.9% less time and the run was
+    23.4% shorter (two runs per version). The whole genome on that L4, with one GPU and the default
+    settings, went from 9,949 s to 7,352 s (−26.1%, one reversed pair of runs). On an RTX 4090,
+    with the plain kernel and the same work unit, the score gate took 24.1% less time, the GPU was
+    busy 21.9% less, and the run was 18.4% shorter. The runs on work unit 0 used one GPU, made the
+    query's seeds on the GPU, and had the kernel of the score gate fixed for each run.
+  </p>
   <AlgorithmJourney markdown={journey} />
 </DocsLayout>

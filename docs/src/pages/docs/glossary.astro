@@ -1,0 +1,247 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro"
+import Figure from "../../components/Figure.astro"
+import { withBase } from "../../lib/site"
+
+const page = (path: string) => withBase(`docs/${path}`)
+---
+
+<DocsLayout title="Glossary" description="The words these pages use, what each one means, and the names under which the program shows it to you.">
+  <p>
+    Each thing has one name on these pages. Options, file names and the lines a run prints sometimes
+    use another name for the same thing, and those are listed under "You meet it as".
+  </p>
+
+  <h2>The two genomes</h2>
+  <dl class="words">
+    <dt id="reference">reference, query</dt>
+    <dd>
+      The two genomes you compare. The reference is the one hspZ sorts into a
+      <a href="#seed-table">seed table</a>, and the query is the one whose seeds are matched against it.
+    </dd>
+    <dd class="meet">You meet it as <code>-r</code> and <code>-q</code>. "Target" in <code>--target-prefix</code> means the reference.</dd>
+
+    <dt id="sequence">sequence</dt>
+    <dd>One chromosome or scaffold in a genome file.</dd>
+    <dd class="meet">You meet it as "record" in messages and in <code>--help</code>.</dd>
+
+    <dt id="strand">strand</dt>
+    <dd>
+      Plus is the query as the file has it, and minus is its reverse complement. The reference is always
+      read as the file has it. hspZ searches both unless you pass <code>--strand plus</code> or
+      <code>--strand minus</code>.
+    </dd>
+    <dd class="meet">You meet it as <code>-S</code>, as <code>plus</code> and <code>minus</code> in file names, and as the seventh column of a segments file.</dd>
+
+    <dt id="soft-masked">soft-masked</dt>
+    <dd>
+      Written in lower case, which is how repeat maskers mark repeats. hspZ takes no seed from a window
+      that holds a soft-masked base, and it scores a soft-masked base as −1,000 against any base. With
+      the default scores and the default X-drop of 910, an extension therefore ends at the first
+      soft-masked base it reaches, so an HSP stops at the edge of a masked repeat. With the default settings an N
+      ends an extension in the same way.
+    </dd>
+  </dl>
+
+  <h2>From seeds to HSPs</h2>
+  <dl class="words">
+    <dt id="seed-pattern">seed pattern</dt>
+    <dd>
+      Which positions of a short window have to match. The default, <code>12of19</code>, looks at a window
+      of 19 bases and asks for a match at 12 fixed positions. The other 7 may hold anything.
+    </dd>
+    <dd class="meet">You meet it as <code>--seed</code>, and as "shape" in the source.</dd>
+
+    <dt id="seed">seed</dt>
+    <dd>
+      One window of a genome, read through the seed pattern: the 12 bases at the positions that count.
+      The algorithm pages also call these bases the seed word.
+    </dd>
+    <dd class="meet">You meet it as <code>seeds</code> in the <code>--time</code> report, and as "k-mer" in the source.</dd>
+
+    <dt id="transition">transition</dt>
+    <dd>
+      A change between A and G, or between C and T. Two seeds still match if they differ by one
+      transition, unless you pass <code>--notransition</code>.
+    </dd>
+
+    <dt id="seed-table">seed table</dt>
+    <dd>
+      The seeds of one reference block, sorted so that all places where the same seed occurs stand
+      together. Since 0.2.0 the join makes such a table for the query as well.
+    </dd>
+    <dd class="meet">You meet it as the files of <code>hspZ index</code>.</dd>
+
+    <dt id="seed-hit">seed hit</dt>
+    <dd>A place in the reference and a place in the query whose seeds match.</dd>
+    <dd class="meet">You meet it as <code>hits</code>, <code>--max-hits</code> and <code>--hit-stats</code>, and as "anchor" in the source.</dd>
+
+    <dt id="diagonal">diagonal</dt>
+    <dd>
+      All pairs of positions with the same distance between the reference position and the query
+      position. An alignment without gaps stays on one diagonal, which is why hspZ sorts and compares
+      HSPs by it.
+    </dd>
+    <dd class="meet">You meet it as <code>-D</code> and <code>--diagonal-runs</code>.</dd>
+
+    <dt id="extend">extend</dt>
+    <dd>
+      To grow a seed hit base by base in both directions, without gaps, adding up the score of every
+      pair of bases.
+    </dd>
+
+    <dt id="x-drop">X-drop</dt>
+    <dd>
+      How far the running score may fall below the best score reached so far before extending stops in
+      that direction. The default is 910. The HSP ends where the best score was reached.
+    </dd>
+    <dd class="meet">You meet it as <code>--xdrop</code>, and as LASTZ's X.</dd>
+
+    <dt id="score-gate">score gate</dt>
+    <dd>
+      A first extension that only computes the score. Nearly every seed hit fails it, and only the rest
+      are extended once more to find where the HSP begins and ends.
+    </dd>
+    <dd class="meet">You meet its result in the help text, which calls the hits that pass "score-gate survivors".</dd>
+
+    <dt id="sieve">sieve</dt>
+    <dd>
+      The first part of the score gate since 0.1.0. From a few counts it works out the highest score a
+      seed hit could reach, and it rejects the hit when even that is below the threshold. A hit it
+      can't reject goes on to the exact scoring.
+    </dd>
+    <dd class="meet">You meet it as <code>gate sieve:</code> in the <code>--time</code> report.</dd>
+
+    <dt id="hsp">HSP</dt>
+    <dd>
+      High-scoring segment pair: a stretch of the reference and a stretch of the query of the same
+      length, aligned without gaps, whose score reaches the threshold. hspZ's own
+      <code>--help</code> spells it "high-scoring ungapped alignment pair", which says the same.
+    </dd>
+    <dd class="meet">You meet it as one line of a <code>.segments</code> file, and as <code>#raw HSPs</code> in the report.</dd>
+
+    <dt id="threshold">threshold, or K</dt>
+    <dd>The lowest score an HSP may have. The default is 3,000.</dd>
+    <dd class="meet">You meet it as <code>--hspthresh</code> or <code>-H</code>, and as LASTZ's K.</dd>
+
+    <dt id="entropy">entropy</dt>
+    <dd>
+      A number between 0 and 1 that is small when an HSP is made of few different bases, such as a long
+      run of A. An HSP that scores between K and 3K has its score multiplied by it, unless you pass
+      <code>--noentropy</code>.
+    </dd>
+
+    <dt id="join">join, or lossless join</dt>
+    <dd>
+      The way a run finds its seed hits since 0.2.0: it lists the seeds of both genomes and brings equal
+      ones together, and it drops a hit early when the bases stored beside the two seeds prove that the
+      hit cannot reach the threshold. The files are the same as without it.
+    </dd>
+    <dd class="meet">You meet it as <code>--join</code>, <code>--no-join</code>, and lines that begin with <code>hspz lossless join:</code>.</dd>
+  </dl>
+
+  <h2>How a genome is cut up</h2>
+  <Figure name="pieces" alt="A genome is packed into blocks of whole chromosomes. A query block is cut into intervals, an interval into batches, and the seed hits of a batch into chunks." width={1800} height={800}>
+    The pieces a run works with, and the option that sets the size of each. Not to scale.
+  </Figure>
+  <dl class="words">
+    <dt id="block">block</dt>
+    <dd>
+      Whole sequences packed together, about 500 million bases per block. A sequence is never cut to
+      fit, so a block can be larger or smaller than that.
+    </dd>
+    <dd class="meet">
+      You meet it as <code>-B</code>, <code>--seq-block-size</code> and <code>--query-block-size</code>, as
+      <code>block1</code> (a query block) and <code>r0</code> (a reference block) in file names, and as "bin" in
+      messages and <code>--help</code>.
+    </dd>
+
+    <dt id="work-unit">work unit</dt>
+    <dd>One reference block compared with one query block.</dd>
+    <dd class="meet">You meet it as the rows of the <code>unit ledger:</code>.</dd>
+
+    <dt id="interval">interval</dt>
+    <dd>10 million bases of a query block. Each interval has its own output file.</dd>
+    <dd class="meet">You meet it as <code>-I</code>, and as <code>tmp3</code> in file names.</dd>
+
+    <dt id="batch">batch</dt>
+    <dd>250,000 positions of the query whose seeds are matched together.</dd>
+    <dd class="meet">You meet it as <code>-C</code> or <code>--wga-chunk-size</code>. The option says "chunk" for what these pages call a batch.</dd>
+
+    <dt id="chunk">chunk</dt>
+    <dd>
+      The seed hits of one batch, or a part of them when the batch has
+      <code>--max-hits</code> hits or more. Duplicate HSPs are removed inside one chunk, so the same HSP can be written once for each of two
+      chunks.
+    </dd>
+    <dd class="meet">You meet it as <code>--max-hits</code>, and as <code>MAX_HITS</code> in messages.</dd>
+
+    <dt id="plan">plan</dt>
+    <dd>
+      The blocks, the work units and their order. hspZ fixes it before the run starts, and the output
+      follows it.
+    </dd>
+    <dd class="meet">You meet it as <code>--dump-plan</code>, <code>--dump-manifest</code>, and "layout" in messages.</dd>
+  </dl>
+
+  <h2>The machine</h2>
+  <dl class="words">
+    <dt id="gpu">GPU</dt>
+    <dd>The graphics processor that does the work.</dd>
+    <dd class="meet">You meet it as "device" in the lines a run prints.</dd>
+
+    <dt id="host">host</dt>
+    <dd>The rest of the computer: its processors and its main memory.</dd>
+
+    <dt id="worker">worker</dt>
+    <dd>The part of hspZ that drives one GPU. <code>--gpus 4</code> starts up to four.</dd>
+
+    <dt id="kernel">kernel</dt>
+    <dd>A function that runs on the GPU. The algorithm pages name them as the source does.</dd>
+
+    <dt id="launch">launch</dt>
+    <dd>One start of a kernel on the GPU.</dd>
+
+    <dt id="warp">warp, lane</dt>
+    <dd>
+      A GPU runs its threads in groups of 32 that execute the same instruction together. Such a group
+      is a warp, and one of its 32 threads is a lane. The algorithm pages use both words.
+    </dd>
+
+    <dt id="vote">vote</dt>
+    <dd>
+      One instruction in which every lane of a warp answers yes or no, and each lane gets all 32
+      answers back. A warp uses it to find, for example, the first lane where the score has dropped.
+    </dd>
+  </dl>
+
+  <h2>Output</h2>
+  <dl class="words">
+    <dt id="segments-file">segments file</dt>
+    <dd>
+      A text file with one HSP per line, in the form that <code>lastz --segments</code> reads.
+      <a href={page("outputs/")}>Output files</a> explains the name and the columns.
+    </dd>
+
+    <dt id="kegalign">KegAlign</dt>
+    <dd>
+      The C++ and CUDA program whose output hspZ reproduces. Where these pages compare the two, they
+      mean KegAlign with the fix described on <a href={page("exactness/")}>Same output every time</a>.
+    </dd>
+    <dd class="meet">You meet it as <code>--kegalign-bins</code> and <code>hspZ compare</code>, and as "the oracle" in the help text.</dd>
+
+    <dt id="identical">identical output</dt>
+    <dd>The same files, byte for byte.</dd>
+    <dd class="meet">You meet it as "byte-identical" in the changelog.</dd>
+
+    <dt id="checksum">checksum</dt>
+    <dd>
+      A short fingerprint of a file, such as the one <code>sha256sum</code> prints. Two runs wrote
+      identical output if their checksums agree.
+    </dd>
+    <dd class="meet">You meet it as "digest" in the help text and the changelog.</dd>
+
+    <dt id="setting">setting</dt>
+    <dd>An option on the command line, or an environment variable that begins with <code>HSPZ_</code>.</dd>
+  </dl>
+</DocsLayout>

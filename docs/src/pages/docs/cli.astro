@@ -1,9 +1,20 @@
 ---
 import DocsLayout from "../../layouts/DocsLayout.astro"
 import reference from "../../generated/cli-reference.txt?raw"
+import { withBase } from "../../lib/site"
 ---
 
-<DocsLayout title="CLI reference" description="A checked-in snapshot generated directly from the production Clap definitions.">
-  <p>This reference covers `hspZ`, `run`, `index`, `benchmark`, `compare`, and `hits-estimate`. CI regenerates it from the release binary and fails if the snapshot drifts.</p>
+<DocsLayout title="Options" description="Every command and option, as hspZ itself prints them with --help." wide>
+  <p>
+    This page is what <code>--help</code> prints for <code>hspZ</code> and its commands <code>run</code>,
+    <code>index</code>, <code>benchmark</code>, <code>compare</code> and <code>hits-estimate</code>. It is
+    generated from the program, and our checks fail when this copy differs from what the released
+    program prints.
+  </p>
+  <p>
+    The help text uses the program's own words. Where it says bin, record, device, layout,
+    digest, oracle or survivors, the <a href={withBase("docs/glossary/")}>glossary</a> has the word that
+    the other pages use for it.
+  </p>
   <pre><code>{reference}</code></pre>
 </DocsLayout>

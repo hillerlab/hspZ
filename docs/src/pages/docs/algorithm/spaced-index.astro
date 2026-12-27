@@ -4,13 +4,21 @@ import AlgorithmJourney from "../../../components/AlgorithmJourney.astro"
 import journey from "../../../journeys/spaced-index.md?raw"
 ---
 
-<DocsLayout title="B. Spaced-seed index" description="Map full valid windows into stable 12-of-19 reference buckets and an oracle-ordered query seed stream." wide>
-  <p>A spaced shape validates its full width, then packs only the care positions. `T` marks a care position that also permits a transition variant.</p>
-  <pre aria-label="12 of 19 care-bit and bucket layout"><code>{`base       0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18
-12of19    T T T 0 T 0 0 T T 0  0  T  0  T  0  T  T  T  T
-packed     [ twelve ordered 2-bit bases = one k-mer index ]
+<DocsLayout title="B. The seed table" description="How the seed pattern turns a window of bases into a number, and how hspZ lists every seed of a reference block." wide>
+  <p>
+    The seed table answers one question fast: where in the reference block does this seed occur? To
+    build it, hspZ checks every window of the block, packs the compared bases of a valid window into
+    one number, and writes the window's position into the list of that number.
+  </p>
+  <p>
+    In the pattern below, <code>T</code> marks a position that is compared and that may also differ by
+    a transition, and <code>0</code> a position that is skipped.
+  </p>
+  <pre aria-label="The pattern 12of19 and how the seed table is stored"><code>{`position   0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18
+12of19     T T T 0 T 0 0 T T 0  0  T  0  T  0  T  T  T  T
+packed     [ the twelve compared bases, two bits each = one seed word ]
 
-bucket k   pos_table[index[k-1] .. index[k]]
-            low reference positions  →  high reference positions`}</code></pre>
+list of seed word k   pos_table[ index_table[k-1] .. index_table[k] ]
+                      reference positions, from low to high`}</code></pre>
   <AlgorithmJourney markdown={journey} />
 </DocsLayout>

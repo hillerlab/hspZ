@@ -2,14 +2,24 @@
 import DocsLayout from "../../../layouts/DocsLayout.astro"
 import AlgorithmJourney from "../../../components/AlgorithmJourney.astro"
 import journey from "../../../journeys/hit-discovery.md?raw"
+import { withBase } from "../../../lib/site"
 ---
 
-<DocsLayout title="C. Hit discovery" description="Count seed occurrences, preserve MAX_HITS chunk boundaries, and expand reference/query anchors in oracle order." wide>
-  <p>The cumulative hit array is both a total and an address map. It is therefore part of exactness, not temporary bookkeeping.</p>
-  <pre aria-label="Counts, prefixes, and backwards anchor writes"><code>{`seed count       0   3   1   0   5
-inclusive prefix 0   3   4   4   9
+<DocsLayout title="C. Finding seed hits" description="Finding seed hits by lookup: every seed of the query is looked up in the reference's seed table, and the hits are written in a fixed order." wide>
+  <p class="note">
+    Since 0.2.0 a run finds its seed hits by the <a href={withBase("docs/algorithm/join/")}>join</a>
+    (page I). The steps on this page find seed hits by lookup, which a run does where the join isn't
+    used, and for any batch that <code>--max-hits</code> cuts. Both ways give the same HSPs.
+  </p>
+  <p>
+    The order of the seed hits matters here. Chunks are cut along it, and duplicates are removed
+    inside a chunk, so another order could give other HSPs. The running sums on this page therefore
+    do two jobs. They say how many hits there are, and they say where each one is written.
+  </p>
+  <pre aria-label="Counts, running sums, and hits written from back to front"><code>{`hits per seed    0   3   1   0   5
+running sum      0   3   4   4   9
 
-seed 1 writes    [2] [1] [0]     ← backwards from prefix 3
+seed 1 writes    [2] [1] [0]                 from back to front, below its sum of 3
 seed 2 writes                [3]
 seed 4 writes    [8] [7] [6] [5] [4]`}</code></pre>
   <AlgorithmJourney markdown={journey} />

@@ -1,97 +1,196 @@
 import DocsLayout from "../../layouts/DocsLayout.astro"
+import Figure from "../../components/Figure.astro"
 
-<DocsLayout title="Exactness knobs" description="Block geometry and MAX_HITS are part of the output contract, not performance-only tuning.">
+<DocsLayout title="Same output every time" description="When two runs write identical files, and the few settings that change which HSPs you get.">
 
-## The rule
+hspZ is built so that you can repeat a run and compare the result byte for byte. This page says
+when that holds and which settings change the [HSPs](../glossary/#hsp). If you run hspZ with its defaults on one
+machine, the first section is all you need.
 
-hspZ is byte-identical to the C++ oracle when the plan, seed stream, scoring
-parameters, and `MAX_HITS` match — on every tested fixture and on whole hg38 ×
-mm39. The oracle is KegAlign with the uninitialised-read fix in
-`assets/tests/kegalign-uninit-rchr.patch`; unpatched, KegAlign is not
-deterministic. Two limits remain: the entropy logarithm is an independent
-implementation (relative error ≤ 3.4e-14), so an entropy-adjusted score, or its
-comparison with the threshold, can differ when the product of score and entropy lands within about
-1e-10 of an integer, though no difference has been observed; and a seed batch
-whose hits exceed 2^32 is refused, because both tools index hits with 32 bits.
-The error names the work unit and the remedies: soft-mask repeats, or choose a
-smaller `-B`, `-C` or `-I`, which is a new layout. A changed layout gets a
-new frozen digest; it is not compared against a digest from another layout.
+## What you can rely on
 
-The score-gate sieve of 0.1.0 is not a knob in this sense: it rejects an anchor
-only when an upper bound on its score is below the threshold, so the bytes are
-those of 0.0.6 (whole hg38 × mm39 on an A100: the same 3,864 files). It switches
-itself off, and `--time` says why, whenever the bound would not hold: `--ambiguous
-n` or `iupac`, an `--xdrop` of 1000 or more with default scoring, IUPAC codes
-other than N in the query, or a custom matrix whose mismatches do not drift
-downward. `HSPZ_GATE_SIEVE=0` scores every anchor exactly.
+1. Two runs write identical files when they have the same [plan](../glossary/#plan), the same
+   `--max-hits` and otherwise the same options. The number of GPUs may differ: one GPU and several
+   write the same files, split files (`-D`) and archives (`-Z`) included. With the defaults on one machine, plan and `--max-hits` normally are the same from run to
+   run. The exception is a GPU whose memory is so full that hspZ has to make the blocks smaller,
+   which a section below explains.
+2. Settings that only make a run faster leave the files as they are. This covers the
+   [lossless join](../join/), the [sieve](../glossary/#sieve) of the score gate, and the variables
+   in [Tuning variables](../tuning/). The one variable that changes the plan is marked there.
+3. With matching settings, hspZ writes what KegAlign writes, byte for byte. Matching means that
+   the plan, the seeds, the scoring and `--max-hits` agree. We have checked this on every test
+   input we have and on whole human against mouse (hg38 × mm39). [Two limits](#two-limits) remain.
 
-The lossless join of 0.2.0 is not a knob in this sense either. It finds the seed hits by joining the two
-sequences' seed lists and drops a hit only when an upper bound on its extension's score, taken from bases
-stored beside both lists, is below the threshold; and it ends every chunk where a run without it ends it.
-The bytes are those of a run without it (whole hg38 × mm39 on an A100: the same 3,864 files). A `run` uses
-it by itself wherever its proof holds and its tables fit the device. Where they do not, it says so in one
-line on standard error (`hspz lossless join: not used ...`) and takes the path without it, which writes the
-same files: with `--index`, `--paired`, `--cpu-only`, `--hit-stats` or `--dump-raw`; a seed of more than 32
-bases or 15 care positions; an `--xdrop` outside 0 to 1,048,576; an `--hspthresh` below 0 or above 2^30;
-`--ambiguous` scores above zero; a scoring matrix its class bound cannot cover; a reference block of more
-than 4,293,918,720 bases; and, for one reference block at a time, a block whose tables do not fit the
-device beside the join's own buffers. `--no-join` never uses it. `--join` requires it: each of these cases
-is then refused by name, the first ones before any device work. `--join-merge`, `--join-windows` and
-`--join-deal` (with `--join`) decide what is on a card at once and never the bytes; a run that cannot merge
-its blocks safely says so in one line and runs them unmerged.
+KegAlign needs one fix for the third point, the patch in
+`assets/tests/kegalign-uninit-rchr.patch`. Without it, KegAlign reads two variables before it has
+set them, and a few scores then depend on what happened to be in memory, so KegAlign's own output
+changes from run to run.
 
-| knob | default | why the HSP set can move |
+## The settings that change the HSPs
+
+Six options decide how the genomes are cut into pieces. A change to any of them can change which
+HSPs you get.
+
+<Figure name="pieces" alt="A genome is packed into blocks of whole chromosomes. A query block is cut into intervals, an interval into batches, and the seed hits of a batch into chunks." width={1800} height={800}>
+  The pieces a run works with, and the option that sets the size of each. Not to scale.
+</Figure>
+
+| Option | Default | What it changes |
 | --- | --- | --- |
-| `-B`, `--seq-block-size` | 500,000,000 | changes reference bins and, unless overridden, query bins |
-| `--query-block-size` | `-B` | changes query bins and per-unit chunk/dedup scope |
-| `--max-hits` | `4,194,304 × device GiB` (device 0) | changes hit-stream chunk boundaries |
-| `--kegalign-bins` | off | replaces balanced LPT bins with KegAlign sequential fill |
-| `-C`, `--wga-chunk-size` | 250,000 | changes seed-batch boundaries, and with them chunk and dedup scope |
-| `-I`, `--lastz-interval-size` | 10,000,000 | changes the query intervals (`tmp<n>` files) and the seed batches inside them |
+| `-B`, `--seq-block-size` | 500,000,000 | The reference [blocks](../glossary/#block) and, unless you set the next option, the query blocks. |
+| `--query-block-size` | the value of `-B` | The query blocks, and with them the chunks of every work unit. |
+| `--kegalign-bins` | off | How sequences are put into blocks: one after another in the order of the file, as KegAlign does it, instead of balanced by length. |
+| `-I`, `--lastz-interval-size` | 10,000,000 | The [intervals](../glossary/#interval) of the query, which are the `tmp<n>` files, and the batches inside them. |
+| `-C`, `--wga-chunk-size` | 250,000 | The [batches](../glossary/#batch), and with them the chunks. |
+| `--max-hits` | 4,194,304 × the GiB of memory on the first GPU | Where a batch with many seed hits is cut into [chunks](../glossary/#chunk). |
 
-`--max-hits` is the semantic chunk target, resolved once per run. The physical
-hit capacity is derived separately from free device memory and decides only
-whether a run fits, never its bytes.
+### Why the cuts matter
 
-Within one layout and `MAX_HITS`, one and many GPUs emit byte-identical files,
-including diagonal partitions and tarballs.
+Seed hits that lie close together on one diagonal grow into the same HSP, or into HSPs that lie
+inside one another. hspZ removes such duplicates, as KegAlign does, but only among the HSPs of one
+chunk. Move a cut, and two hits that shared a chunk can end up in two chunks, where both of their
+HSPs are kept.
 
-## Why layout changes output
+<Figure name="chunks" alt="Two seed hits on the same diagonal grow into the same HSP. When both fall into one chunk, one copy is kept. When a cut between chunks falls between them, both copies are written." width={1800} height={600}>
+  The same two seed hits with the cut in two places. Duplicates are removed inside one chunk, so
+  a cut between the two hits keeps both HSPs.
+</Figure>
 
-```text
-chromosome bins
-      ↓
-reference × query work units
-      ↓
-MAX_HITS chunks
-      ↓
-host dedup scope
-      ↓
-final HSP set
-```
+Moving a cut can therefore add or remove HSPs of two kinds only: an exact copy of an HSP that both
+results have, and an HSP that contains another one on the same diagonal or lies inside it. Few
+HSPs are affected. On four RTX 4090s, hg38 chr1 to 22 and X against mm39 chr1 to 19, X and Y gave
+15,158,480 HSPs with `-B 1000000000` and 15,157,574 with the default `-B 500000000`, and each
+result is the right one for its block size.
 
-On the frozen 4× RTX 4090 whole-genome run, hg38 chr1–22,X versus mm39
-chr1–19,X,Y produced 15,158,480 HSPs at `-B 1000000000` and 15,157,574 at
-`-B 500000000`. Both are valid outputs for their layouts.
+Because of this, compare a result only with one that was cut in the same way. If you keep a
+[checksum](../glossary/#checksum) of your output, keep one for each set of these options.
 
-## Memory preflight can refine the plan
+### `--max-hits` follows your GPU
 
-`plan_within_budget` silently halves the requested block targets, reference and
-query together, until the largest work unit fits device memory. If a chromosome
-is too large to fit atomically, hspZ fails before allocation; `--kegalign-bins`
-never shrinks and fails instead. Use `--time` to inspect the accepted
-`lifecycle:` line and `--dump-plan plan.tsv` to record bin membership.
+Unless you set it, `--max-hits` is 4,194,304 times the memory of the first GPU in GiB, which is
+KegAlign's rule. A GPU with another amount of memory therefore cuts its chunks in other places. To
+compare runs from two different GPUs, give both the same `--max-hits`.
 
-To run the same plan elsewhere, `--dump-manifest` freezes the accepted plan and
-hit cap, and `--from-manifest` replays it. The replaying node must use the same
-binary, inputs and parameters, including the resolved scoring matrix, strand and
-record prefixes, and it fails rather than replans when the frozen plan does not
-fit its devices.
+hspZ settles this number once per run. How many hits really fit on the GPU is worked out
+separately from the free memory. That second number decides whether a run fits and has no effect
+on the files.
 
-## Multiplicity verdicts
+### When hspZ changes the plan for you
 
-When comparing HSP sets, `EXACT`, `DUPLICATES-ONLY`, and `CONTAINED-EXTRA` are
-acceptable under the multiplicity gate. Losing a unique anchor is a failure.
-Different layout knobs are compared to their own frozen digest first.
+Before a run starts, hspZ checks that its largest work unit fits the memory that is free on the
+GPU. If it doesn't, hspZ halves the block sizes, for reference and query together, until it does,
+and it does so without asking. The run then has another plan than the same command on a larger
+GPU.
+
+You can see afterwards what happened: `--time` prints a `lifecycle:` line with the plan that was
+accepted, and `--dump-plan plan.tsv` writes which sequence went into which block.
+
+With `--kegalign-bins` hspZ never makes blocks smaller and stops instead. It also stops, before it
+takes any memory, when a single chromosome is too large for the GPU, because a chromosome is never
+cut.
+
+### Run the same plan on another machine
+
+`--dump-manifest` writes the accepted plan and the value of `--max-hits` to a file, and `--from-manifest` on
+another machine runs exactly that plan. The second machine needs the same hspZ binary, the same
+inputs and the same parameters, which includes the scoring matrix as it was resolved, the strand
+and the name prefixes. If the plan doesn't fit its GPUs, the run stops, because a new plan
+would be another result.
+
+## Choosing a block size
+
+The default of 500 million bases is the block size at which hspZ's output was matched with
+KegAlign's, and hspZ keeps it whatever `--gpus` says. Any other `-B` or `--query-block-size` gives
+another plan with its own result.
+
+If you want to know whether another plan is faster on your machine, `-B 0` works one out that
+gives every worker about the same number of work units, prints it and runs it. Measure it against the default on that machine before you adopt it. What `-B 0`
+chooses depends on the number of workers, which is the smaller of `--gpus` and the GPUs hspZ can
+see:
+
+- With one worker it is exactly the default plan.
+- With two or more workers, written W here, the reference gets the smallest multiple of W blocks
+  that is no fewer than the default plan has, and at most one block per sequence. The query becomes
+  a single block if that fits both the GPU memory of each worker and the host's memory.
+- If you pass `--query-block-size` as well, hspZ keeps it.
+- If the plan it works out doesn't fit, hspZ goes back to the default rule, or stops if you passed
+  `--query-block-size`.
+
+The run prints a line that starts with `layout: auto W=` and gives the `--seq-block-size` and
+`--query-block-size` that produce the same plan again. `--dump-manifest` records them too.
+
+`-B 0` can't be combined with `--kegalign-bins`, `--query-list` or `--index`. To see the plan for
+W workers on a machine with fewer GPUs, set `HSPZ_LAYOUT_FORCE_WORKERS=W`.
+
+`--query-block-size` is useful by itself. More reference blocks help to spread work over several
+workers. More query blocks only multiply the number of work units, and each unit costs a change
+of query and adds chunk cuts. So if the reference needs smaller blocks, you can set
+`--query-block-size` above `-B` and leave the query in larger ones.
+
+### Count the seed hits first
+
+`hspZ hits-estimate` runs on the CPU alone and prints one row per work unit: the reference block,
+the query block, their sizes in bases, and the exact number of seed hits the unit will have. It
+plans as `run` does with the same options, and its counts are the `hits` column of the
+`unit ledger:` that `--time` prints. The GPU time of a unit follows that count: about 0.37 ns per
+hit on an RTX 4090 (0.0.4) and 0.54 ns on an A100 80GB PCIe. Both numbers are from before
+the join existed.
+
+The plan matches the one of `run` as long as `run` doesn't have to shrink it to fit the GPU.
+`-B 0` gives the default plan here, as it does for `run` on one GPU. To look at an automatic plan,
+pass the two block sizes that its `layout:` line printed.
+
+`--stride N` counts every N-th position of the query and multiplies by N, which makes the count an
+estimate. `run` itself never calls `hits-estimate`. To divide the work of several GPUs by
+these counts, give the table to `run` as `HSPZ_UNIT_COST=hits:PATH`.
+
+## Two limits
+
+There are two cases where we can't promise KegAlign's files.
+
+The first is the entropy step. hspZ computes the logarithm with its own code, which agrees with
+NVIDIA's `__nv_log` to a relative error of 3.4e-14. An entropy-adjusted score, or its comparison with
+the threshold, can therefore differ when the product of score and entropy lies within about 1e-10
+of a whole number, which we have never seen happen.
+
+The second is a batch with more than 2^32 seed hits. Both programs count hits in 32 bits, so hspZ
+refuses such a batch. The error names the work unit and what you can do: soft-mask the repeats, or
+choose a smaller `-B`, `-C` or `-I`. A smaller value moves the cuts, so its result is one of its
+own.
+
+## Comparing two sets of HSPs
+
+`assets/tests/multiplicity_gate.sh` in the repository compares two results and gives one of these
+verdicts:
+
+| Verdict | Meaning |
+| --- | --- |
+| `EXACT` | The two results are the same. |
+| `DUPLICATES-ONLY` | Both hold the same distinct HSPs, and the extra lines are exact copies of HSPs that both have. |
+| `CONTAINED-EXTRA` | Every extra HSP contains an HSP of the other result on the same diagonal, or lies inside one. |
+| `FAIL` | Anything else: an HSP was lost, or an extra one is of neither kind. |
+| `EMPTY` | Both results have no HSPs at all, which counts as a failure. |
+
+`DUPLICATES-ONLY` and `CONTAINED-EXTRA` are what a different plan or `--max-hits` is allowed to
+cause. Two runs with the same plan and the same `--max-hits` have to be `EXACT`.
+
+## Why the faster routes give the same files
+
+The sieve of the score gate, which hspZ has had since 0.1.0, rejects a seed hit only when an upper
+limit on its score is below the threshold. Such a hit would have failed the exact scoring too, so
+the files are those of a run without the sieve: for whole hg38 × mm39 on an A100, the same 3,864
+files that 0.0.6 wrote.
+
+The sieve turns itself off whenever that upper limit would not hold, and `--time` gives the reason. That
+is the case with `--ambiguous n` or `iupac`, and with a scoring matrix of your own whose
+mismatches don't pull the score down. Two more cases apply only when
+[`HSPZ_GATE_SIEVE_MASK=1`](../tuning/#hspz_gate_sieve_mask) is set: an `--xdrop` of 1,000
+or more with the default scores, and IUPAC codes other than N in the query. `HSPZ_GATE_SIEVE=0`
+turns the sieve off by hand.
+
+The lossless join of 0.2.0 works on the same principle, and it ends every chunk where a run
+without it ends it. For whole hg38 × mm39 on an A100 it writes the same files as a run without it.
+[The lossless join](../join/#when-a-run-does-not-use-it) lists the cases in which a run goes
+without it.
 
 </DocsLayout>

@@ -1,0 +1,77 @@
+import DocsLayout from "../../layouts/DocsLayout.astro"
+
+<DocsLayout title="Align two whole genomes" description="Run hspZ on two complete genomes, and pass the result to LASTZ file by file.">
+
+For two whole genomes, the hspZ command is the one from [Your first run](../quick-start/) with the
+two genome files:
+
+```bash
+docker run --rm --gpus all \
+  -v "$PWD:/data" \
+  ghcr.io/hillerlab/hspz:0.2.0 \
+  hspZ run \
+    --reference /data/reference.2bit \
+    --query /data/query.2bit \
+    --output /data/segments \
+    --time
+```
+
+Without `--strand`, hspZ searches both strands. Add `--hspthresh` if your K is not 3,000, and
+`--gpus` if the machine has more than one GPU ([Run on several GPUs](../gpus/)). The measuring
+behind `--time` takes a few percent of a whole-genome run, so leave it out once you no longer read
+the report.
+
+## The files you get
+
+You get many files. hspZ packs each genome into [blocks](../glossary/#block) of whole chromosomes,
+about 500 million bases each, and compares every reference block with every query block. Every
+10 million bases of a query block then get one file for each reference block and strand:
+
+```text
+segments/tmp1.block0.r0.plus.segments
+segments/tmp1.block0.r0.minus.segments
+segments/tmp2.block0.r0.plus.segments
+...
+```
+
+Human against mouse (hg38 × mm39) gives 3,864 files. If one file is easier to move around, `-Z`
+writes the same entries into a single archive, `segments.tar.gz` for the command above.
+[Output files](../outputs/) explains the names and the options that change them.
+
+## Passing the files to LASTZ
+
+Each LASTZ run takes one pair of sequences and the HSPs of that pair. A block holds several
+chromosomes, so one file of a whole-genome run can hold the HSPs of several chromosome pairs. For
+every file:
+
+1. Split its lines by the two names in columns 1 and 4, so that each part holds one pair of
+   sequences.
+2. For each part, start LASTZ with those two sequences from the 2bit files, and with the part as
+   `--segments`.
+3. Pass the strand that the file name gives, `--strand=plus` or `--strand=minus`.
+
+The other LASTZ options are those of [Your first run](../quick-start/#2-pass-them-to-lastz). A
+file that mixes several pairs always has to be split first, also when both 2bit files hold the
+whole genomes.
+
+The hspZ backend that is being developed in `make_lastz_chains` does these steps for you. We'll
+recommend it here once it has been released there.
+
+## How much GPU memory it takes
+
+Human against mouse peaks at 20.8 GiB of GPU memory on an A100. The same pair also runs on an L4,
+which has 24 GB, at a peak of 16.5 GiB. Both numbers are from
+hspZ 0.2.0. hspZ fits what it keeps on the GPU to the memory that is there, and
+[The lossless join](../join/#the-gpu-memory-it-needs), the page about how a run finds its seed hits,
+explains how.
+
+Before a run starts, hspZ checks that its largest [work unit](../glossary/#work-unit) fits the GPU.
+If it doesn't, hspZ halves the block size for reference and query together until it does. Smaller
+blocks are a different [plan](../glossary/#plan), and a different plan can give a slightly
+different set of HSPs, so look at the `lifecycle:` line that `--time` prints if you compare runs
+from two machines. [Same output every time](../exactness/) has the details. A single chromosome
+that is too large for the GPU stops the run before any memory is taken.
+
+<p className="next">Next: <a href="../gpus/">Run on several GPUs</a>, or <a href="../exactness/">Same output every time</a>.</p>
+
+</DocsLayout>

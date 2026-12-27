@@ -2,9 +2,19 @@
 import DocsLayout from "../../../layouts/DocsLayout.astro"
 import AlgorithmJourney from "../../../components/AlgorithmJourney.astro"
 import journey from "../../../journeys/execution.md?raw"
+import { withBase } from "../../../lib/site"
 ---
 
-<DocsLayout title="H. Parallel execution" description="Split work units or whole reference bins across workers, overlap order-neutral preparation, and replay arbitrary GPU completions deterministically." wide>
-  <p>Parallelism changes who runs a WorkUnit and when it finishes. It does not change the plan, within-unit hit stream, or the ordinal order observed by the emitter.</p>
+<DocsLayout title="H. Several GPUs at once" description="How the work units are divided among the GPUs, what runs in parallel, and why the files come out the same." wide>
+  <p>
+    With more than one GPU, two things change: which worker runs a work unit, and when the unit is
+    finished. The plan stays the same, and so do the seed hits inside a unit and the order in which
+    the results are written.
+  </p>
+  <p>
+    <a href={withBase("docs/gpus/")}>Run on several GPUs</a> is the guide, and
+    <a href={withBase("docs/tuning/#dividing-the-work")}>Tuning variables</a> has the exact rules for
+    dividing the work.
+  </p>
   <AlgorithmJourney markdown={journey} />
 </DocsLayout>

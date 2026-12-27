@@ -1,13 +1,15 @@
 import DocsLayout from "../../layouts/DocsLayout.astro"
 
-<DocsLayout title="Quick start" description="Generate one LASTZ-compatible segment set, then hand it to gapped extension.">
+<DocsLayout title="Your first run" description="Find the HSPs between one chromosome of each genome, and pass them to LASTZ.">
 
-<div className="warning"><strong>Preview release.</strong> This example is deliberately one chromosome pair and one strand. Whole genomes need partition-aware orchestration.</div>
+This page takes one chromosome from each genome, finds their [HSPs](../glossary/#hsp) (the matches
+without gaps) with hspZ, and passes them to LASTZ. It is the smallest run that shows both steps. Whole genomes work the same way but give many
+more files, and [Align two whole genomes](../whole-genomes/) covers those.
 
-## 1. Generate HSPs
+You'll need the container from [Install](../install/), LASTZ, and two files in the current folder,
+`reference.2bit` and `query.2bit`, each holding the one chromosome you want to compare.
 
-The alignment profile used here is `K=2400, L=3000, H=2000, Y=9400`.
-K belongs to hspZ, so it must be passed explicitly—hspZ's default is 3000.
+## 1. Find the HSPs
 
 ```bash
 docker run --rm --gpus all \
@@ -22,16 +24,35 @@ docker run --rm --gpus all \
     --time
 ```
 
-For a non-empty first interval this writes
-`segments/tmp1.block0.r0.plus.segments`. No output file is created for an
-interval with no accepted HSP.
+`--strand plus` searches the query as the file has it. If you leave it out, hspZ searches the
+reverse complement as well. `--hspthresh 2400` is the lowest score an HSP may have, and the default
+is 3,000. `--time` adds a timing report at the end. Strand and
+threshold are set here so that the two steps of this page match: the LASTZ command below reads the
+plus strand, and the table at the end shows where the threshold goes.
 
-## 2. Run LASTZ from that segment set
+When the run has finished, look in `segments/`. You should find
+`tmp1.block0.r0.plus.segments`, with one HSP per line. A line looks like this one:
 
-Select the same reference and query records named inside the segment file.
+```text
+chr20   10541   10608   chr19   7731    7798    +   4187
+```
+
+The columns are the reference sequence with the start and end of the match, the query sequence with
+its start and end, the strand and the score.
+
+`tmp1` holds the HSPs of the first 10 million bases of the query. A longer query gives `tmp2`,
+`tmp3` and so on, one file for every 10 million bases. hspZ writes a file only if it has at least one
+line, so a stretch without any HSP has no file, and an empty folder means that nothing reached the
+threshold.
+[Output files](../outputs/) explains every part of the name.
+
+## 2. Pass them to LASTZ
+
+Give LASTZ the same two sequences that the segments file names in its first and fourth columns. For
+the line shown above, those are `chr20` and `chr19`:
 
 ```bash
-lastz reference.2bit/chrRef query.2bit/chrQuery \
+lastz reference.2bit/chr20 query.2bit/chr19 \
   --segments=segments/tmp1.block0.r0.plus.segments \
   --strand=plus \
   --gappedthresh=3000 \
@@ -39,30 +60,33 @@ lastz reference.2bit/chrRef query.2bit/chrQuery \
   --ydrop=9400 \
   --allocate:traceback=1.99G \
   --format=axt+ \
-  --output=chrRef.chrQuery.plus.axt
+  --output=chr20.chr19.plus.axt
 ```
 
-The parameter ownership is load-bearing:
+LASTZ extends the HSPs with gaps and writes the alignments to the `.axt` file. With more than one
+segments file, run LASTZ once per file and give each run its own output name.
 
-| parameter | value | consumer |
-| --- | ---: | --- |
-| K | 2400 | `hspZ run --hspthresh 2400` |
-| L | 3000 | `lastz --gappedthresh=3000` |
-| H | 2000 | `lastz --inner=2000` |
-| Y | 9400 | `lastz --ydrop=9400` |
+## Which program gets which parameter
 
-hspZ short `-H` means `--hspthresh`—LASTZ K—not LASTZ `--inner`.
+If you describe a LASTZ run by its K, L, H and Y, K is the one that now goes to hspZ, and the
+other three go to LASTZ as before. The run above uses K=2400, L=3000, H=2000 and
+Y=9400:
 
-## Whole genomes
+| LASTZ name | What it sets | Value here | Pass it as |
+| --- | --- | ---: | --- |
+| K | HSP threshold | 2400 | `hspZ run --hspthresh 2400` |
+| L | gapped alignment threshold | 3000 | `lastz --gappedthresh=3000` |
+| H | inner alignment threshold | 2000 | `lastz --inner=2000` |
+| Y | Y-drop of the gapped extension | 9400 | `lastz --ydrop=9400` |
 
-A whole-genome `.segments` directory contains multiple partitions and both
-strands. Run LASTZ once per partition, split mixed files by reference/query
-chromosome pair, select those two 2bit records, and pass the strand encoded in
-the filename/record. Do not feed two whole-genome 2bit files and one mixed
-segment file to a single LASTZ process.
+K has to be given to hspZ whenever it is not 3,000, because 3,000 is what hspZ uses if you say
+nothing. In hspZ the short option `-H` means `--hspthresh`, so it sets K. It has nothing to do with
+LASTZ's H, which is `--inner`.
 
-The hspZ backend under development in `make_lastz_chains` is the reference
-orchestration. It becomes the recommended public path only after that backend
-is released there.
+The seed pattern, the X-drop and the scoring matrix of the search for HSPs are hspZ's as well. The
+options are `--seed`, `--xdrop` and `--scoring`, and [Options](../cli/) lists what each one is if
+you leave it out.
+
+<p className="next">Next: <a href="../whole-genomes/">Align two whole genomes</a>.</p>
 
 </DocsLayout>

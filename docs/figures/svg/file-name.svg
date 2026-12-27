@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="1800" height="430" viewBox="0 0 1800 430">
+<rect id="ground" x="0" y="0" width="1800" height="430" fill="#FAF9F5"/>
+<g id="name" inkscape:groupmode="layer" inkscape:label="The file name">
+<text font-family="Arial, Helvetica, sans-serif" font-size="84" fill="#1F1E1D" stroke="#1F1E1D" stroke-width="2.18" stroke-linejoin="round" letter-spacing="1.01" text-anchor="start" xml:space="preserve"><tspan x="327.941" y="236">tmp3</tspan></text>
+<rect x="327.941" y="260" width="190.781" height="10" rx="4" fill="#E08057" stroke="#4A4946" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#1F1E1D" text-anchor="middle" xml:space="preserve"><tspan x="423.331" y="320">interval 3 of</tspan><tspan x="423.331" y="354.8">the query block</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="84" fill="#66655F" stroke="#66655F" stroke-width="2.18" stroke-linejoin="round" letter-spacing="1.01" text-anchor="start" xml:space="preserve"><tspan x="518.722" y="236">.</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="84" fill="#1F1E1D" stroke="#1F1E1D" stroke-width="2.18" stroke-linejoin="round" letter-spacing="1.01" text-anchor="start" xml:space="preserve"><tspan x="543.066" y="236">block1</tspan></text>
+<rect x="543.066" y="150" width="248.867" height="10" rx="4" fill="#E08057" stroke="#4A4946" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#1F1E1D" text-anchor="middle" xml:space="preserve"><tspan x="667.5" y="128">query block 1</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="84" fill="#66655F" stroke="#66655F" stroke-width="2.18" stroke-linejoin="round" letter-spacing="1.01" text-anchor="start" xml:space="preserve"><tspan x="791.933" y="236">.</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="84" fill="#1F1E1D" stroke="#1F1E1D" stroke-width="2.18" stroke-linejoin="round" letter-spacing="1.01" text-anchor="start" xml:space="preserve"><tspan x="816.278" y="236">r0</tspan></text>
+<rect x="816.278" y="260" width="76.7104" height="10" rx="4" fill="#557795" stroke="#4A4946" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#1F1E1D" text-anchor="middle" xml:space="preserve"><tspan x="854.633" y="320">reference</tspan><tspan x="854.633" y="354.8">block 0</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="84" fill="#66655F" stroke="#66655F" stroke-width="2.18" stroke-linejoin="round" letter-spacing="1.01" text-anchor="start" xml:space="preserve"><tspan x="892.988" y="236">.</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="84" fill="#1F1E1D" stroke="#1F1E1D" stroke-width="2.18" stroke-linejoin="round" letter-spacing="1.01" text-anchor="start" xml:space="preserve"><tspan x="917.332" y="236">plus</tspan></text>
+<rect x="917.332" y="150" width="158.133" height="10" rx="4" fill="#87867F" stroke="#4A4946" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#1F1E1D" text-anchor="middle" xml:space="preserve"><tspan x="996.399" y="93.2">strand of the query:</tspan><tspan x="996.399" y="128">plus or minus</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="84" fill="#66655F" stroke="#66655F" stroke-width="2.18" stroke-linejoin="round" letter-spacing="1.01" text-anchor="start" xml:space="preserve"><tspan x="1075.46" y="236">.</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="84" fill="#1F1E1D" stroke="#1F1E1D" stroke-width="2.18" stroke-linejoin="round" letter-spacing="1.01" text-anchor="start" xml:space="preserve"><tspan x="1099.81" y="236">segments</tspan></text>
+<rect x="1099.81" y="260" width="372.25" height="10" rx="4" fill="#5C8A3A" stroke="#4A4946" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#1F1E1D" text-anchor="middle" xml:space="preserve"><tspan x="1285.93" y="320">one HSP per line,</tspan><tspan x="1285.93" y="354.8">for LASTZ</tspan></text>
+</g>
+</svg>

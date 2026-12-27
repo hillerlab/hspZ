@@ -1,0 +1,215 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="1800" height="570" viewBox="0 0 1800 570">
+<rect id="ground" x="0" y="0" width="1800" height="570" fill="#0B0B0B"/>
+<g id="step_1" inkscape:groupmode="layer" inkscape:label="1 Compare 12 of 19 positions">
+<circle cx="93.0" cy="97.5" r="23" fill="#EDEDED" stroke="none" stroke-width="0"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="30" fill="#1B1B1A" stroke="#1B1B1A" stroke-width="1.02" stroke-linejoin="round" letter-spacing="0.36" text-anchor="middle" xml:space="preserve"><tspan x="93" y="108">1</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="36" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.94" stroke-linejoin="round" letter-spacing="0.43" text-anchor="start" xml:space="preserve"><tspan x="130" y="110">Compare 12 of 19 positions</tspan></text>
+<rect x="97" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="102.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="102.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="110" y="250">T</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="110" y="431">T</tspan></text>
+<rect x="135" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="140.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="140.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="148" y="250">C</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="148" y="431">C</tspan></text>
+<rect x="173" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="178.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="178.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="186" y="250">A</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="186" y="431">A</tspan></text>
+<rect x="211" y="170" width="26" height="26" rx="4" fill="#1B1B1A" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="216.5" y="291" width="15" height="17.55" rx="3" fill="#26343F" stroke="#C9C8C2" stroke-width="1.2"/>
+<rect x="216.5" y="351.45" width="15" height="17.55" rx="3" fill="#4A2E22" stroke="#C9C8C2" stroke-width="1.2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="224" y="250">G</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="224" y="431">T</tspan></text>
+<rect x="249" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="254.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="254.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="262" y="250">T</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="262" y="431">T</tspan></text>
+<rect x="287" y="170" width="26" height="26" rx="4" fill="#1B1B1A" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="292.5" y="291" width="15" height="17.55" rx="3" fill="#26343F" stroke="#C9C8C2" stroke-width="1.2"/>
+<rect x="292.5" y="351.45" width="15" height="17.55" rx="3" fill="#4A2E22" stroke="#C9C8C2" stroke-width="1.2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="300" y="250">G</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="300" y="431">G</tspan></text>
+<rect x="325" y="170" width="26" height="26" rx="4" fill="#1B1B1A" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="330.5" y="291" width="15" height="17.55" rx="3" fill="#26343F" stroke="#C9C8C2" stroke-width="1.2"/>
+<rect x="330.5" y="351.45" width="15" height="17.55" rx="3" fill="#4A2E22" stroke="#C9C8C2" stroke-width="1.2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="338" y="250">A</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="338" y="431">G</tspan></text>
+<rect x="363" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="368.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="368.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="376" y="250">C</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="376" y="431">C</tspan></text>
+<rect x="401" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="406.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="406.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="414" y="250">T</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="414" y="431">T</tspan></text>
+<rect x="439" y="170" width="26" height="26" rx="4" fill="#1B1B1A" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="444.5" y="291" width="15" height="17.55" rx="3" fill="#26343F" stroke="#C9C8C2" stroke-width="1.2"/>
+<rect x="444.5" y="351.45" width="15" height="17.55" rx="3" fill="#4A2E22" stroke="#C9C8C2" stroke-width="1.2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="452" y="250">T</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="452" y="431">T</tspan></text>
+<rect x="477" y="170" width="26" height="26" rx="4" fill="#1B1B1A" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="482.5" y="291" width="15" height="17.55" rx="3" fill="#26343F" stroke="#C9C8C2" stroke-width="1.2"/>
+<rect x="482.5" y="351.45" width="15" height="17.55" rx="3" fill="#4A2E22" stroke="#C9C8C2" stroke-width="1.2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="490" y="250">G</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="490" y="431">A</tspan></text>
+<rect x="515" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="520.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="520.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="528" y="250">C</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="528" y="431">C</tspan></text>
+<rect x="553" y="170" width="26" height="26" rx="4" fill="#1B1B1A" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="558.5" y="291" width="15" height="17.55" rx="3" fill="#26343F" stroke="#C9C8C2" stroke-width="1.2"/>
+<rect x="558.5" y="351.45" width="15" height="17.55" rx="3" fill="#4A2E22" stroke="#C9C8C2" stroke-width="1.2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="566" y="250">A</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="566" y="431">A</tspan></text>
+<rect x="591" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="596.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="596.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="604" y="250">A</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="604" y="431">A</tspan></text>
+<rect x="629" y="170" width="26" height="26" rx="4" fill="#1B1B1A" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="634.5" y="291" width="15" height="17.55" rx="3" fill="#26343F" stroke="#C9C8C2" stroke-width="1.2"/>
+<rect x="634.5" y="351.45" width="15" height="17.55" rx="3" fill="#4A2E22" stroke="#C9C8C2" stroke-width="1.2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="642" y="250">T</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="642" y="431">A</tspan></text>
+<rect x="667" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="672.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="672.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="680" y="250">G</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="680" y="431">G</tspan></text>
+<rect x="705" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="710.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="710.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="718" y="250">C</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="718" y="431">C</tspan></text>
+<rect x="743" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="748.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="748.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="756" y="250">A</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="756" y="431">A</tspan></text>
+<rect x="781" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="786.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="786.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="794" y="250">G</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="794" y="431">G</tspan></text>
+<path d="M88 278H816" fill="none" stroke="#C9C8C2" stroke-width="26" stroke-linejoin="round" stroke-linecap="round" />
+<path d="M88 278H816" fill="none" stroke="#557795" stroke-width="22" stroke-linejoin="round" stroke-linecap="round" />
+<path d="M88 382H816" fill="none" stroke="#C9C8C2" stroke-width="26" stroke-linejoin="round" stroke-linecap="round" />
+<path d="M88 382H816" fill="none" stroke="#E08057" stroke-width="22" stroke-linejoin="round" stroke-linecap="round" />
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="start" xml:space="preserve"><tspan x="70" y="496">a black square: this position is compared.</tspan><tspan x="70" y="530.8">The other 7 may hold any base</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="start" xml:space="preserve"><tspan x="838" y="288">reference</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="start" xml:space="preserve"><tspan x="838" y="392">query</tspan></text>
+</g>
+<g id="step_2" inkscape:groupmode="layer" inkscape:label="2 Allow one transition">
+<circle cx="1029.0" cy="97.5" r="23" fill="#EDEDED" stroke="none" stroke-width="0"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="30" fill="#1B1B1A" stroke="#1B1B1A" stroke-width="1.02" stroke-linejoin="round" letter-spacing="0.36" text-anchor="middle" xml:space="preserve"><tspan x="1029" y="108">2</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="36" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.94" stroke-linejoin="round" letter-spacing="0.43" text-anchor="start" xml:space="preserve"><tspan x="1066" y="110">Allow one transition</tspan></text>
+<rect x="1033" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1038.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="1038.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1046" y="250">T</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1046" y="431">T</tspan></text>
+<rect x="1071" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1076.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="1076.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1084" y="250">C</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1084" y="431">C</tspan></text>
+<rect x="1109" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1114.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="1114.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1122" y="250">A</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1122" y="431">A</tspan></text>
+<rect x="1147" y="170" width="26" height="26" rx="4" fill="#1B1B1A" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1152.5" y="291" width="15" height="17.55" rx="3" fill="#26343F" stroke="#C9C8C2" stroke-width="1.2"/>
+<rect x="1152.5" y="351.45" width="15" height="17.55" rx="3" fill="#4A2E22" stroke="#C9C8C2" stroke-width="1.2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="1160" y="250">G</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="1160" y="431">T</tspan></text>
+<rect x="1185" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1190.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="1190.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1198" y="250">T</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1198" y="431">T</tspan></text>
+<rect x="1223" y="170" width="26" height="26" rx="4" fill="#1B1B1A" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1228.5" y="291" width="15" height="17.55" rx="3" fill="#26343F" stroke="#C9C8C2" stroke-width="1.2"/>
+<rect x="1228.5" y="351.45" width="15" height="17.55" rx="3" fill="#4A2E22" stroke="#C9C8C2" stroke-width="1.2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="1236" y="250">G</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="1236" y="431">G</tspan></text>
+<rect x="1261" y="170" width="26" height="26" rx="4" fill="#1B1B1A" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1266.5" y="291" width="15" height="17.55" rx="3" fill="#26343F" stroke="#C9C8C2" stroke-width="1.2"/>
+<rect x="1266.5" y="351.45" width="15" height="17.55" rx="3" fill="#4A2E22" stroke="#C9C8C2" stroke-width="1.2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="1274" y="250">A</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="1274" y="431">G</tspan></text>
+<rect x="1299" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1304.5" y="291" width="15" height="39" rx="3" fill="#F0D174" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="1304.5" y="330" width="15" height="39" rx="3" fill="#F0D174" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1312" y="250">C</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1312" y="431">T</tspan></text>
+<rect x="1337" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1342.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="1342.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1350" y="250">T</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1350" y="431">T</tspan></text>
+<rect x="1375" y="170" width="26" height="26" rx="4" fill="#1B1B1A" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1380.5" y="291" width="15" height="17.55" rx="3" fill="#26343F" stroke="#C9C8C2" stroke-width="1.2"/>
+<rect x="1380.5" y="351.45" width="15" height="17.55" rx="3" fill="#4A2E22" stroke="#C9C8C2" stroke-width="1.2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="1388" y="250">T</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="1388" y="431">T</tspan></text>
+<rect x="1413" y="170" width="26" height="26" rx="4" fill="#1B1B1A" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1418.5" y="291" width="15" height="17.55" rx="3" fill="#26343F" stroke="#C9C8C2" stroke-width="1.2"/>
+<rect x="1418.5" y="351.45" width="15" height="17.55" rx="3" fill="#4A2E22" stroke="#C9C8C2" stroke-width="1.2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="1426" y="250">G</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="1426" y="431">A</tspan></text>
+<rect x="1451" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1456.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="1456.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1464" y="250">C</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1464" y="431">C</tspan></text>
+<rect x="1489" y="170" width="26" height="26" rx="4" fill="#1B1B1A" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1494.5" y="291" width="15" height="17.55" rx="3" fill="#26343F" stroke="#C9C8C2" stroke-width="1.2"/>
+<rect x="1494.5" y="351.45" width="15" height="17.55" rx="3" fill="#4A2E22" stroke="#C9C8C2" stroke-width="1.2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="1502" y="250">A</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="1502" y="431">A</tspan></text>
+<rect x="1527" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1532.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="1532.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1540" y="250">A</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1540" y="431">A</tspan></text>
+<rect x="1565" y="170" width="26" height="26" rx="4" fill="#1B1B1A" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1570.5" y="291" width="15" height="17.55" rx="3" fill="#26343F" stroke="#C9C8C2" stroke-width="1.2"/>
+<rect x="1570.5" y="351.45" width="15" height="17.55" rx="3" fill="#4A2E22" stroke="#C9C8C2" stroke-width="1.2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="1578" y="250">T</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="middle" xml:space="preserve"><tspan x="1578" y="431">A</tspan></text>
+<rect x="1603" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1608.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="1608.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1616" y="250">G</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1616" y="431">G</tspan></text>
+<rect x="1641" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1646.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="1646.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1654" y="250">C</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1654" y="431">C</tspan></text>
+<rect x="1679" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1684.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="1684.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1692" y="250">A</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1692" y="431">A</tspan></text>
+<rect x="1717" y="170" width="26" height="26" rx="4" fill="#EDEDED" stroke="#C9C8C2" stroke-width="2"/>
+<rect x="1722.5" y="291" width="15" height="39" rx="3" fill="#557795" stroke="#C9C8C2" stroke-width="1.5"/>
+<rect x="1722.5" y="330" width="15" height="39" rx="3" fill="#E08057" stroke="#C9C8C2" stroke-width="1.5"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1730" y="250">G</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#EDEDED" stroke="#EDEDED" stroke-width="0.75" stroke-linejoin="round" letter-spacing="0.35" text-anchor="middle" xml:space="preserve"><tspan x="1730" y="431">G</tspan></text>
+<path d="M1024 278H1752" fill="none" stroke="#C9C8C2" stroke-width="26" stroke-linejoin="round" stroke-linecap="round" />
+<path d="M1024 278H1752" fill="none" stroke="#557795" stroke-width="22" stroke-linejoin="round" stroke-linecap="round" />
+<path d="M1024 382H1752" fill="none" stroke="#C9C8C2" stroke-width="26" stroke-linejoin="round" stroke-linecap="round" />
+<path d="M1024 382H1752" fill="none" stroke="#E08057" stroke-width="22" stroke-linejoin="round" stroke-linecap="round" />
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#A8A7A0" text-anchor="start" xml:space="preserve"><tspan x="1006" y="496">one of the 12 may differ by a transition:</tspan><tspan x="1006" y="530.8">A for G, or C for T (yellow)</tspan></text>
+</g>
+</svg>
