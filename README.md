@@ -53,24 +53,3 @@
     </a>
   </p>
 </p>
-
-## What it does
-
-hspZ finds the stretches that two genomes share, on one or more GPUs. It writes them as HSPs
-(high-scoring segment pairs, the ungapped matches that LASTZ builds its alignments from) to
-`.segments` files, which `lastz --segments` reads. In a LASTZ, chain and net pipeline it takes over
-seeding and ungapped extension. Gapped extension, chaining and netting stay as they are.
-
-## Your first run
-
-```bash
-docker pull ghcr.io/hillerlab/hspz:0.2.0
-docker run --rm --gpus all -v "$PWD:/data" ghcr.io/hillerlab/hspz:0.2.0 \
-  hspZ run --reference /data/reference.2bit --query /data/query.2bit --output /data/segments
-```
-
-You need an NVIDIA GPU of the Turing generation or newer. AMD GPUs run through the
-`:0.2.0-zluda` image. The [docs](https://hillerlab.github.io/hspZ/) show how to
-[install](https://hillerlab.github.io/hspZ/docs/install/) hspZ, how to
-[pass the files to LASTZ](https://hillerlab.github.io/hspZ/docs/quick-start/), how to use several
-GPUs, and when two runs write identical files.
