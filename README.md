@@ -1,3 +1,9 @@
+> [!IMPORTANT]
+> - **If you use this tool or the data provided in our public repositories, do not forget to cite:** [A Gonzales-Irribarren, N T Mu, B Kirilenko, PF Stadler, M Hiller. Rapid and robust pairwise genome alignment with high sensitivity. bioRxiv 2026.12.12.773488; doi: https://doi.org/10.64898/2026.12.12.773488]
+
+> [!TIP]
+> - **Visit our public WGA databses for**: [latest T2T genomes](https://genome.senckenberg.de/download/T2TAlignmentChains/) covering more than 7k alignments for mammals, aves, turtles and fishes!
+
 <p align="center">
   <p align="center">
     <img width=100 align="center" src="./assets/figures/hz.png" >
