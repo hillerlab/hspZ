@@ -125,7 +125,7 @@ RUN set -eux; \
         bad=$(nm -D --undefined-only "/build/bin/hspZ-$arch" \
                 | grep -oE 'cu[A-Za-z]+_v[0-9]+' \
                 | grep -vE \
-                    'cuDevicePrimaryCtxRelease_v2|cuEventDestroy_v2|cuMemAllocHost_v2|cuMemAlloc_v2|cuMemcpyDtoHAsync_v2|cuMemcpyHtoDAsync_v2|cuMemcpyHtoD_v2|cuMemFree_v2|cuMemGetInfo_v2|cuStreamDestroy_v2' \
+                    'cuDevicePrimaryCtxRelease_v2|cuEventDestroy_v2|cuMemAllocHost_v2|cuMemAlloc_v2|cuMemcpyDtoDAsync_v2|cuMemcpyDtoHAsync_v2|cuMemcpyHtoDAsync_v2|cuMemcpyHtoD_v2|cuMemFree_v2|cuMemGetInfo_v2|cuStreamDestroy_v2' \
                 || true); \
         test -z "$bad" \
             || { echo "FATAL: hspZ-$arch needs post-CUDA-4.0 driver symbols: $bad" >&2; exit 1; }; \
@@ -150,7 +150,7 @@ RUN mkdir -p /build/fixtures && python3 assets/tests/gen_fixtures.py /build/fixt
 FROM nvidia/cuda:12.6.3-base-ubuntu24.04 AS nvidia
 ARG HSPZ_NVIDIA_ARCH=sm_75
 ARG GIT_SHA=unknown
-ARG HSPZ_VERSION=0.1.3
+ARG HSPZ_VERSION=0.2.0
 LABEL org.opencontainers.image.source="https://github.com/hillerlab/hspZ" \
       org.opencontainers.image.revision="$GIT_SHA" \
       org.opencontainers.image.version="$HSPZ_VERSION" \
@@ -183,7 +183,7 @@ FROM rocm/dev-ubuntu-24.04:6.2 AS zluda
 ARG ZLUDA_VERSION=v6
 ARG ZLUDA_ASSET=zluda-linux-3fe12063.tar.gz
 ARG GIT_SHA=unknown
-ARG HSPZ_VERSION=0.1.3
+ARG HSPZ_VERSION=0.2.0
 
 LABEL org.opencontainers.image.source="https://github.com/hillerlab/hspZ" \
       org.opencontainers.image.revision="$GIT_SHA" \

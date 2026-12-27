@@ -1,0 +1,68 @@
+import DocsLayout from "../../layouts/DocsLayout.astro"
+import Figure from "../../components/Figure.astro"
+
+<DocsLayout title="What hspZ does" description="Where hspZ sits in a genome alignment, what it needs from you, and what it gives back.">
+
+Before two genomes can be aligned, something has to find the stretches they share. hspZ does that
+search on one or more GPUs. It looks for HSPs (high-scoring segment pairs, the ungapped matches that
+LASTZ builds its alignments from) and writes them to files that LASTZ can read.
+
+<Figure name="pipeline" alt="Two genomes go into hspZ, which finds matches without gaps on a GPU. LASTZ turns them into alignments with gaps, which are then chained and netted." width={1800} height={470}>
+  hspZ is the first step of a LASTZ, chain and net pipeline. The steps after it stay as they are.
+</Figure>
+
+## Where it fits
+
+On its own, LASTZ does three things in a row. It finds seed hits, which are places where a
+short window of one genome matches a window of the other. It extends them without gaps into HSPs. Then it extends the HSPs with gaps into
+alignments. hspZ takes over the first two, and you start LASTZ with `--segments` so that it reads
+hspZ's HSPs and goes straight to the third. Chaining and netting follow as before.
+
+If you have used KegAlign, hspZ does the same job and is built to write the same files. It is
+written in Rust and CUDA.
+
+## What you need
+
+hspZ reads two genomes as FASTA, gzipped FASTA or 2bit. It helps a lot if repeats are
+[soft-masked](../glossary/#soft-masked), because hspZ takes no seeds from masked sequence. Repeats
+that are not masked can produce so many seed hits that a run stops with an error that asks you to
+mask them.
+
+The GPU has to be an NVIDIA GPU of the Turing generation (a T4, for example) or
+newer. AMD GPUs run through ZLUDA, a layer that lets CUDA programs run on them. We test that route
+for correct output and make no claim about its speed.
+
+To run it you need Docker, or a Rust and CUDA toolchain if you'd like to build hspZ yourself.
+[Install](../install/) has both.
+
+## What you get
+
+A folder of `.segments` files with one HSP per line:
+
+```text
+chr20   10541   10608   chr19   7731    7798    +   4187
+```
+
+That line says that bases 10,541 to 10,608 of the reference's chr20 match bases 7,731 to 7,798 of the
+query's chr19 on the plus strand, with a score of 4,187. [Output files](../outputs/) explains the file
+names and the columns.
+
+For human against mouse (hg38 × mm39, from FASTA), hspZ 0.2.0 needs about two minutes on one A100
+with 80 GB, and under five on an L4 with 24 GB. [The lossless join](../join/#how-much-faster-a-run-gets) has
+the measurements.
+
+## What you can rely on
+
+Run hspZ twice in the same way on the same machine and you get the same files, byte for byte. The
+one exception is a GPU whose memory is nearly full, where hspZ may have to cut the genomes into
+smaller blocks. One GPU and several GPUs write the same files too, as long as the plan and
+`--max-hits` are the same. And with matching settings the files are the ones that KegAlign writes,
+on every input we have tested, whole human against mouse included. KegAlign needs one small fix
+for that comparison.
+
+[Same output every time](../exactness/) says what "the same plan" and "matching settings" mean,
+and names the two cases where we can't promise identical files.
+
+<p className="next">Next: <a href="../install/">Install</a>, then <a href="../quick-start/">Your first run</a>. If you'd like to know how it works first, see <a href="../algorithm/tour/">The idea in one figure</a>.</p>
+
+</DocsLayout>

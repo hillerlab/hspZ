@@ -514,6 +514,7 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::cli::{Cli, Command};
     use clap::Parser;
 

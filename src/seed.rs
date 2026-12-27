@@ -740,11 +740,126 @@ impl SeedTable {
     }
 }
 
+/// The seed table of several blocks laid end to end, from the blocks' own
+/// tables; block `b` begins at `offsets[b]`. A word's list is block 0's positions, then
+/// block 1's, and so on, each plus its block's offset. So it holds exactly the blocks'
+/// positions, and ascends if theirs do. Every thread writes its own part of both tables.
+#[cfg(any(
+    test,
+    all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    )
+))]
+#[allow(clippy::unnecessary_fold)]
+pub fn merge_tables(
+    tables: &[SeedTable],
+    offsets: &[u32],
+    threads: usize,
+) -> Result<SeedTable, String> {
+    let words = tables.first().map_or(0, |t| t.index_table.len());
+    if words == 0 || tables.len() != offsets.len() {
+        return Err(format!(
+            "internal: {} seed tables to merge, {} offsets",
+            tables.len(),
+            offsets.len()
+        ));
+    }
+    if tables.iter().any(|t| {
+        t.index_table.len() != words || t.index_table[words - 1] as usize != t.pos_table.len()
+    }) {
+        return Err("internal: the seed tables to merge are not of one seed".into());
+    }
+    let total: u64 = tables.iter().map(|t| t.pos_table.len() as u64).sum();
+    if total > u64::from(u32::MAX) {
+        return Err(format!(
+            "the merged seed table's {total} positions do not fit in 32 bits"
+        ));
+    }
+
+    let threads = threads.max(1);
+    // A table holds where its lists end, so the merged ends are the sums of the blocks'.
+    let mut index_table = vec![0u32; words];
+    let part = words.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (i, ends) in index_table.chunks_mut(part).enumerate() {
+            scope.spawn(move || {
+                for (w, end) in ends.iter_mut().enumerate() {
+                    *end = tables.iter().map(|t| t.index_table[i * part + w]).sum();
+                }
+            });
+        }
+    });
+
+    // Ranges of words with about equally many positions.
+    let cuts: Vec<usize> = (1..threads as u64)
+        .map(|t| {
+            let want = total * t / threads as u64;
+            index_table.partition_point(|&end| u64::from(end) < want)
+        })
+        .chain([words])
+        .collect();
+    let mut pos_table = vec![0u32; total as usize];
+    let fits = std::thread::scope(|scope| {
+        let mut rest: &mut [u32] = &mut pos_table;
+        let (mut lo, mut done) = (0usize, 0usize);
+        let mut filling = Vec::new();
+        for hi in cuts {
+            if hi <= lo {
+                continue;
+            }
+            let upto = index_table[hi - 1] as usize;
+            let (mut mine, tail) = std::mem::take(&mut rest).split_at_mut(upto - done);
+            rest = tail;
+            done = upto;
+            let from = lo;
+            lo = hi;
+            filling.push(scope.spawn(move || {
+                let mut wrapped = false;
+                let mut starts: Vec<usize> = tables
+                    .iter()
+                    .map(|t| match from {
+                        0 => 0,
+                        w => t.index_table[w - 1] as usize,
+                    })
+                    .collect();
+                for w in from..hi {
+                    for ((table, &offset), start) in tables.iter().zip(offsets).zip(&mut starts) {
+                        let end = table.index_table[w] as usize;
+                        let (list, tail) = std::mem::take(&mut mine).split_at_mut(end - *start);
+                        mine = tail;
+                        for (to, &p) in list.iter_mut().zip(&table.pos_table[*start..end]) {
+                            *to = p.wrapping_add(offset);
+                            wrapped |= *to < p;
+                        }
+                        *start = end;
+                    }
+                }
+                !wrapped && mine.is_empty()
+            }));
+        }
+        // Every thread is joined, whatever the others found.
+        filling
+            .into_iter()
+            .map(|t| t.join().expect("seed merge worker panicked"))
+            .fold(true, |a, b| a && b)
+    });
+    if !fits {
+        return Err("a merged seed position does not fit in 32 bits".into());
+    }
+    Ok(SeedTable {
+        index_table,
+        pos_table,
+    })
+}
+
 /// Collects the seed offsets for one WGA chunk of a query block, matching the
 /// `for (j = i; j < e; j++)` loop in `seeder.cpp`.
 ///
 /// # Example
-/// ```
+/// (The item is private to the crate, so this is not run as a doctest.)
+/// ```ignore
 /// let shape = Shape::parse("12of19").unwrap();
 /// let seq = b"ACGTACGTACGTACGTACGTACGT"; // 24 bases
 /// let seeds = chunk_seeds(seq, &shape, false, (0, 24));
@@ -1844,6 +1959,228 @@ mod tests {
                 assert_eq!(got.pos_table, want.pos_table, "len {}", seq.len());
             }
         }
+    }
+
+    /// Deterministic pseudo-random DNA with soft-masked runs, `N` runs and
+    /// `&` record separators, for the wide-shape test (no `rand`).
+    fn rand_seq(len: usize, mut x: u64) -> Vec<u8> {
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut seq = Vec::with_capacity(len + len / 9973 + 2);
+        while seq.len() < len {
+            let run = (next() % 300 + 1) as usize;
+            let kind = next() % 10;
+            for _ in 0..run {
+                if seq.len() >= len {
+                    break;
+                }
+                let b = b"ACGT"[(next() >> 33) as usize & 3];
+                seq.push(match kind {
+                    0 => b.to_ascii_lowercase(),
+                    1 => b'N',
+                    2 => b'n',
+                    _ => b,
+                });
+                if seq.len() % 9973 == 0 {
+                    seq.push(crate::sequence::SEP);
+                }
+            }
+        }
+        seq.truncate(len);
+        seq
+    }
+
+    /// The wide shape (36 bases, past the sliding-word size) through the
+    /// parallel builder, against serial construction: reference tables only.
+    #[test]
+    fn wide_shape_parallel_tables_match_serial() {
+        let seq = rand_seq(80_000, 0x2545_F491_4F6C_DD1D);
+        assert!(
+            seq.contains(&crate::sequence::SEP),
+            "fixture has separators"
+        );
+        let wide36 = "110000000000000000000000000000000011";
+        let shape = Shape::parse(wide36).unwrap();
+        assert!(
+            shape.size > 32,
+            "wide36 fixture must exceed the sliding-word shape size"
+        );
+        // Above build_parallel's serial threshold (step 1: starts are
+        // `len - size`), so the parallel builder is the one exercised.
+        assert!(
+            seq.len() - shape.size > 65_536,
+            "fixture too short for the parallel builder"
+        );
+        let table = SeedTable::build_parallel(&seq, &shape, 1, 4);
+        let serial = SeedTable::build(&seq, &shape, 1);
+        assert_eq!(
+            table.index_table, serial.index_table,
+            "wide36: parallel index_table differs from serial"
+        );
+        assert_eq!(
+            table.pos_table, serial.pos_table,
+            "wide36: parallel pos_table differs from serial"
+        );
+    }
+
+    /// The unfiltered cap walk (`12of19` with transitions, cap 4; target
+    /// `A` x 23 + `C` with its first base masked to `N`, query `A` x 18 +
+    /// `G` + `N` + `A` x 18 + `C`): five hits in all, and the first seed
+    /// whose cumulative count reaches the cap is at index 1.
+    #[test]
+    fn cap_walk_cuts_at_the_first_reaching_seed() {
+        let shape = Shape::parse("12of19").unwrap();
+        let mut target = vec![b'A'; 23];
+        target.push(b'C');
+        let mut masked_target = target;
+        masked_target[0] = b'N';
+        let mut query = vec![b'A'; 18];
+        query.push(b'G');
+        query.push(b'N');
+        query.extend_from_slice(&[b'A'; 18]);
+        query.push(b'C');
+
+        // Valid target starts and their k-mer counts (position 0 is masked
+        // out, as in the seed table).
+        let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        for pos in 1..=(masked_target.len() - shape.size) {
+            let k = shape.kmer_at(&masked_target, pos);
+            if k != INVALID_KMER {
+                *counts.entry(k).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(
+            counts.get(&0),
+            Some(&4),
+            "fixture trace: four kmer-0 starts"
+        );
+        assert_eq!(counts.get(&1), Some(&1), "fixture trace: one kmer-1 start");
+        assert_eq!(counts.len(), 2, "fixture trace: {counts:?}");
+
+        let qrange = (0u32, (query.len() - shape.size + 1) as u32);
+        let mut words = vec![0u64; max_seeds(qrange.1 - qrange.0, &shape, true)];
+        let n_words = chunk_seeds_into(&query, &shape, true, qrange, &mut words);
+        words.truncate(n_words);
+        assert!(n_words > 1, "fixture has too few words: {n_words}");
+        let hits_of = |ws: &[u64]| -> Vec<u32> {
+            ws.iter()
+                .map(|&w| counts.get(&((w >> 32) as u32)).copied().unwrap_or(0))
+                .collect()
+        };
+        let orig_hits = hits_of(&words);
+        assert_eq!(
+            orig_hits.iter().sum::<u32>(),
+            5,
+            "fixture trace changed: {orig_hits:?}"
+        );
+        // Cap 4: the first word whose cumulative count reaches the cap.
+        let first_reach = |hits: &[u32]| {
+            let mut cum = 0u32;
+            hits.iter().position(|&h| {
+                cum += h;
+                cum >= 4
+            })
+        };
+        assert_eq!(first_reach(&orig_hits), Some(1), "{orig_hits:?}");
+    }
+
+    /// Merging built tables gives, per word, the blocks' positions in
+    /// block order plus offsets -- checked against that concatenation written
+    /// out plainly here, not against a table built over the joined buffer
+    /// (which would index other starts: a whole-buffer build strides from its
+    /// own first base, a block's build from its own). Blocks include an empty
+    /// one, sequences with Ns (windows holding an N index nothing), and the
+    /// many words no block reaches.
+    #[test]
+    fn merge_tables_matches_concatenated_buckets() {
+        let sep = crate::sequence::SEP;
+        let blocks: Vec<Vec<u8>> = vec![
+            [
+                b"ACGTACGTACGTACGTACGTACGT".as_slice(),
+                &[sep],
+                b"TTTTNNNNACGTACGTACGT",
+            ]
+            .concat(),
+            Vec::new(),
+            [
+                b"GGGGCCCCAAAATTTTACGTACGT".as_slice(),
+                &[sep],
+                b"NACGTACGTNNNNACGT",
+            ]
+            .concat(),
+            b"ACGT".to_vec(),
+        ];
+        let mut offsets = Vec::new();
+        let mut at = 0u32;
+        for b in &blocks {
+            offsets.push(at);
+            at += b.len() as u32 + 1;
+        }
+        // The plain concatenation the merge has to reproduce.
+        let mut want_index = Vec::new();
+        let mut want_pos = Vec::new();
+        for spec in ["1111", "12of19"] {
+            let shape = Shape::parse(spec).unwrap();
+            for step in [1u32, 3] {
+                let tables: Vec<SeedTable> = blocks
+                    .iter()
+                    .map(|b| SeedTable::build(b, &shape, step))
+                    .collect();
+                let words = tables[0].index_table.len();
+                want_index.clear();
+                want_pos.clear();
+                for w in 0..words {
+                    for (b, t) in tables.iter().enumerate() {
+                        let end = t.index_table[w] as usize;
+                        let start = if w > 0 {
+                            t.index_table[w - 1] as usize
+                        } else {
+                            0
+                        };
+                        want_pos.extend(t.pos_table[start..end].iter().map(|p| p + offsets[b]));
+                    }
+                    want_index.push(want_pos.len() as u32);
+                }
+                for threads in [1usize, 2, 3, 8] {
+                    let got = merge_tables(&tables, &offsets, threads).unwrap();
+                    assert_eq!(
+                        got.index_table, want_index,
+                        "{spec} step {step} threads {threads}"
+                    );
+                    assert_eq!(
+                        got.pos_table, want_pos,
+                        "{spec} step {step} threads {threads}"
+                    );
+                }
+            }
+        }
+        // Hand-built tables: a word no block holds, an empty block, and a
+        // block whose word list is one long run.
+        let hand = |index: &[u32], pos: &[u32]| SeedTable {
+            index_table: index.to_vec(),
+            pos_table: pos.to_vec(),
+        };
+        let tables = vec![
+            hand(&[2, 2, 5, 5], &[10, 12, 30, 31, 32]),
+            hand(&[0, 0, 0, 0], &[]),
+            hand(&[0, 1, 1, 4], &[7, 40, 41, 42]),
+        ];
+        let got = merge_tables(&tables, &[0, 100, 200], 3).unwrap();
+        assert_eq!(got.index_table, [2, 3, 6, 9]);
+        assert_eq!(got.pos_table, [10, 12, 207, 30, 31, 32, 240, 241, 242]);
+        // No tables, tables that are not whole, too few offsets and positions past
+        // 32 bits are errors, not truncations.
+        assert!(merge_tables(&[], &[], 1).is_err());
+        assert!(merge_tables(&[hand(&[2], &[0])], &[0], 1).is_err());
+        assert!(merge_tables(&[hand(&[1], &[0]), hand(&[0, 1], &[0])], &[0, 1], 1).is_err());
+        assert!(merge_tables(&tables, &[0, 100], 1).is_err());
+        let last = u32::MAX - 42;
+        assert!(merge_tables(&tables, &[0, 100, last], 3).is_ok());
+        assert!(merge_tables(&tables, &[0, 100, last + 1], 3).is_err());
     }
 
     #[test]

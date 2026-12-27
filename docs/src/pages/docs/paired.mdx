@@ -1,0 +1,49 @@
+import DocsLayout from "../../layouts/DocsLayout.astro"
+
+<DocsLayout title="Small pairs of regions" description="Compare sequence 1 with sequence 1, sequence 2 with sequence 2, and so on, in one run.">
+
+Sometimes you have many small pairs of regions that belong together, such as the two sides of every
+gap in a chain, and you want the [HSPs](../glossary/#hsp) of each pair and of nothing else. `--paired` does that in a
+single run:
+
+```bash
+hspZ run --paired --strand plus \
+  --reference regions.ref.fa \
+  --query regions.query.fa \
+  --output OUT
+```
+
+Sequence 1 of the reference file is compared only with sequence 1 of the query file, sequence 2
+with sequence 2, and so on. The result is one file, `OUT/paired.segments`, which hspZ creates even
+when it has no lines.
+
+## The two input files
+
+- They hold the same sequence names in the same order.
+- Each query sequence fits into one [batch](../glossary/#batch) and one
+  [interval](../glossary/#interval), so with the default `-C` it can be about 250,000 bases long.
+- For a pair on the minus strand, put the query sequence into the file already
+  reverse-complemented. A paired run always searches the plus strand, which is why `--strand plus`
+  is part of the command.
+
+## The output
+
+The pairs appear in the order of the input, and the coordinates count from the start of each
+sequence.
+
+For every pair, the lines are identical to the ones that `hspZ run --strand plus` would write for those
+two sequences alone, given the same scoring, seed and `--max-hits` options. The script
+`assets/tests/paired-identity.sh` in the repository checks this.
+
+## Options that don't go with it
+
+`--step` has to be 1. These options are refused together with `--paired`: `-D`, `-Z`,
+`--query-list`, `--index`, `--dump-manifest`, `--from-manifest`, `--dump-plan`, `--dump-raw`,
+`--hit-stats`, `--cpu-only`, `-B 0`, and `--gpus` above 1.
+
+`-B` has another meaning here. It limits how many bases of each side are processed together. hspZ
+also sizes these groups to fit the GPU, and neither limit changes the output.
+
+A paired run does not use the [lossless join](../join/) and prints one line about that.
+
+</DocsLayout>

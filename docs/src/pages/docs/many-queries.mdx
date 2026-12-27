@@ -1,0 +1,204 @@
+import DocsLayout from "../../layouts/DocsLayout.astro"
+
+<DocsLayout title="Many queries, one reference" description="Build the reference's seed tables once and use them for a whole list of queries, in one run or across many.">
+
+To run many queries against one reference, pass them as a list in one run, or build the
+reference's tables once with `hspZ index` and load them in every run. Which of the two you take
+depends on whether the queries are all there when you start.
+
+Both save the same work. A run spends its first seconds on the reference: it packs each block and
+sorts it into a [seed table](../glossary/#seed-table). For one whole-genome query that is a small
+part of the run, and for a hundred small queries against the same reference it is most of it.
+
+## All queries in one run
+
+List the query files, one path per line, and pass the list instead of `--query`:
+
+```bash
+hspZ run \
+  --reference reference.2bit \
+  --query-list queries.txt \
+  --output OUT \
+  --gpus 1
+```
+
+In `queries.txt`, blank lines and lines that begin with `#` are skipped, and a relative path is read
+from the folder that holds `queries.txt`.
+
+Each query is a job with a number, and each job writes into its own folder:
+
+```text
+OUT/000001/tmp1.block0.r0.plus.segments
+OUT/000002/tmp1.block0.r0.plus.segments
+...
+OUT/queries.tsv
+```
+
+`OUT/queries.tsv` has one row per job with its path, size, SHA-256 [checksum](../glossary/#checksum),
+blocks, work units, HSPs and whether it completed. hspZ writes it only after every job has
+succeeded, so in a fresh `OUT` the file tells you that the whole list is done. An `OUT` from an
+earlier run still holds its old `queries.tsv` while the new run is going, so use a fresh folder.
+
+The files of a job are the ones a run of that query alone would write. Only the reference blocks
+are shared: each is built and sent to the GPU once. Everything that decides the output stays the
+job's own, which means its plan, its `--max-hits`, its batches and chunks, and its `-D` splits.
+
+A few options behave a little differently with a list:
+
+- `-Z` writes one archive per job, `OUT/000001.tar.gz` and so on. A path given to `-Z` is ignored,
+  and hspZ prints a note about it.
+- `--dump-plan`, `--dump-manifest` and `--dump-raw` write one file per job, with the job number
+  added to the name (`plan.tsv.000001`).
+- If one job fails, the whole run stops. Files of jobs that were already running can remain.
+- Job folders, or archives, are created at the start and fill up while the run goes on. With
+  `--index` (see below), a job's folder appears only when its first work unit is written.
+
+### With several GPUs
+
+With `--gpus` above 1, the work units of all jobs together are divided among the workers, by the
+same rules as for [a single query](../gpus/#how-the-work-is-divided). `HSPZ_UNIT_PARTITION` still
+chooses between the two ways, and a unit's load is its two block lengths multiplied. The results
+of each job are put back in order before they are written, so a job's files stay the same.
+
+A list differs from a single query in one point: `HSPZ_UNIT_COST=hits:PATH`, which weighs work
+units by counted seed hits, is refused.
+
+### Limits of a list
+
+Every job has to arrive at the same reference blocks, so the options that could give one job other
+blocks are refused: `-B 0`, `--kegalign-bins` and `--from-manifest`
+([Same output every time](../exactness/#the-settings-that-change-the-hsps) describes them). A job
+is refused as well if the GPU memory that a worker may use in a run with several workers would
+change the plan the job gets when it runs alone. hspZ does not plan such a job a second time.
+`--query-list` is an option of `hspZ run` on a GPU only: the `benchmark` command and `--cpu-only`
+reject it.
+
+hspZ goes through the list one reference block at a time, and inside a block the jobs keep the
+order of the list. The first job therefore finishes late. A list gives you the shortest total
+time, so take separate runs if you are waiting for one particular answer.
+
+### How much a list saves
+
+The saving is the preparation of the reference, and that is most of a run only when the query is
+small: below about 130 Mbp (million bases) per run on an RTX 4090 and below
+about 30 Mbp on an L4, by our cost model.
+
+| Queries against hg38 | Machine | As a list | Compared with |
+| --- | --- | ---: | --- |
+| 100 queries of 5 Mbp | one L4 | 1,890 to 1,900 s | 10,400 to 11,600 s as separate runs |
+| 100 queries of 5 Mbp | two RTX 4090s, `--gpus 2` | 255 s | 497 s as a list at `--gpus 1` |
+
+These were measured with 0.0.4. In each row both sides ran with the same fixed settings, which
+are other than the defaults of `--gpus 1`: `HSPZ_DEVICE_SEEDS=1`, `HSPZ_REF_BUCKETS` on for the L4
+and off for the RTX 4090s, and `HSPZ_UNIT_PARTITION=1` at `--gpus 2`.
+[Tuning variables](../tuning/) says what these do.
+
+Queries of whole chromosomes (61 to 121 Mbp) gained 2.6%. For whole-genome queries we expect a gain
+of under 1%, because preparing the reference is 0.27% of such a run, and we have not measured that
+with a list.
+
+## Queries that arrive one by one
+
+If the queries come in separate runs, write the reference's tables to disk once and let every run
+load them:
+
+```bash
+hspZ index --reference reference.2bit --index /local/reference.hspz-index
+hspZ run --query query.fa --index /local/reference.hspz-index --output OUT
+```
+
+The output is identical to a run without the index. For hg38 at the default block size, the index
+took about 120 s to build on an L4 with 0.0.4 and takes 8.9 GB on disk, and a run then loads its
+seven blocks in roughly 12 s.
+
+A run with `--index` does not use the [lossless join](../join/). It prints one line about that
+and finds its seed hits by lookup, which writes the same files. For a large query that can cost
+more time than the index saves.
+
+Keep the index on local storage. On a slow network file system, loading can take longer than
+building, and hspZ warns when one block takes more than 10 s to load.
+
+### With or without `--reference`
+
+`--reference` is optional once you have an index.
+
+Either way, the run plans from the sequence names and lengths stored in the index and loads the
+tables where it would otherwise build them.
+
+Without `--reference`, no reference file is read at all, and the index is trusted.
+
+With it, hspZ checks the reference file against the index in the background while the run goes on.
+The file's sequences have to give the checksum that was recorded when the index was built, which also
+catches an edit that leaves the size unchanged, and they have to carry exactly the index's names
+and lengths. Nothing is written until the check has passed. If it fails, the run exits with an
+error and leaves no output files.
+
+Either way, each block's files are checked against their recorded lengths and checksums while the
+block loads, so a damaged file never reaches the GPU.
+
+### The index has to fit the run
+
+An index fits one way of cutting up the reference. Before anything is sent to the GPU, the run
+checks that `--seed`, `--step`, `-B` and `--kegalign-bins` are the values the index was built with,
+and that its plan has exactly the blocks of the index. If the GPU's memory would force the plan to
+another number of blocks, the run stops with a message, because the tables of the index would no
+longer fit.
+
+The remaining rules are small ones:
+
+- `-B 0` is refused by `index` and by `run --index`.
+- The index stores sequence names without a prefix. Give `--target-prefix` to `run` and leave it
+  out for `index`.
+- `hspZ index` refuses sequence names that are empty or contain whitespace, and blocks of more
+  than 4,294,967,295 bases. It tells you before it builds anything.
+- The `--index` path must not exist yet. hspZ builds in a folder next to it with `.tmp` added and
+  renames it at the end, so a half-written index is never found under the real name.
+- `--index` is an option of `hspZ run` on a GPU only: the `benchmark` command and `--cpu-only`
+  reject it.
+
+### The files of an index
+
+The folder holds a text file `MANIFEST`, a marker file `READY` that is written last, and one
+subfolder per block (`000`, `001` and so on). Each subfolder has three files without headers, in
+little-endian byte order: `index_table` and `pos_table`, which are the seed table, and `enc`, the
+block's bases as hspZ encodes them.
+
+### Lines an index adds to the report
+
+A run with an index prints a line that starts with `index: using` before the workers start, and at
+the end one that starts with `index: loaded` and says what was checked. With `--time`:
+
+- the `lifecycle:` line gains a `loads` count,
+- `input.reference (background)` is the reading of the reference file, when you gave one,
+- `index.verify wait` is the time the run spent waiting for that check, and
+  `index.verify wait (emitter)` is the wait at a job's first work unit, which overlaps with work
+  that goes on.
+
+### How much an index saves
+
+All numbers are for queries of 5 Mbp against an hg38 index, each query in its own run, and were
+measured with 0.0.4.
+
+On an L4, 100 such runs took 10,800 s without an index and 2,680 s with one. Those runs had
+`HSPZ_REF_BUCKETS=1` and `HSPZ_DEVICE_SEEDS=1` set, and the index lay on a local NVMe disk that had
+been read before. They still read the reference and computed its checksum before planning, which takes 4 to 5 s
+for hg38.
+
+That reading is what the background check and leaving out `--reference` save. Per run, with the
+index:
+
+| Machine | Reference read before planning | Reference checked in the background | No `--reference` |
+| --- | ---: | ---: | ---: |
+| L4 | 27.8 s | no number | 23.5 s (−15.6%) |
+| RTX 4090 | 20.8 s | 16.0 s (−22.9%) | 15.8 s (−23.8%) |
+
+The L4 row is from 20 runs per column at the default settings, with identical output. Without
+`--reference`, the first work unit started after 1.76 s instead of 6.15 s, and the peak memory of
+the process fell from 5.1 GB to 2.0 GB. The RTX 4090 row is from 5 runs per column, in one pass.
+
+How much the loading shows depends on the GPU. On an L4, all loads but the first (about 1.7 s) are
+hidden behind the GPU's work. On a faster GPU a small query keeps the GPU busy for less time per
+block than the block takes to load (about 0.6 s against 1.8 s for 5 Mbp on an RTX 4090), so the
+run is then as fast as the loading.
+
+</DocsLayout>

@@ -106,14 +106,19 @@ impl Partitioner {
         self.history.push(count);
     }
 
+    /// The chunk size for the next logical output file, of `count` HSPs. The files after it
+    /// depend on nothing else of it.
+    pub fn next_chunk(&mut self, count: usize) -> Option<usize> {
+        self.observe(count);
+        self.chunk_size_for(count)
+    }
+
     /// Plans one logical output file. `strand` selects the diagonal key.
     pub fn plan(&mut self, recs: Vec<Record>, strand: char) -> Plan {
-        let count = recs.len();
-        self.observe(count);
-        let Some(chunk) = self.chunk_size_for(count) else {
-            return Plan::Whole(recs);
-        };
-        Plan::Split(split(recs, strand, chunk))
+        match self.next_chunk(recs.len()) {
+            None => Plan::Whole(recs),
+            Some(chunk) => Plan::Split(split(recs, strand, chunk)),
+        }
     }
 }
 
@@ -245,6 +250,14 @@ mod tests {
             "count <= chunk means whole"
         );
         assert_eq!(p.chunk_size_for(MAX_CHUNK_SIZE + 1), Some(MAX_CHUNK_SIZE));
+    }
+
+    #[test]
+    fn a_files_own_size_is_part_of_its_history() {
+        let mut p = Partitioner::default();
+        assert_eq!(p.next_chunk(6_000), None);
+        // The median of both sizes.
+        assert_eq!(p.next_chunk(40_000), Some(23_000));
     }
 
     #[test]

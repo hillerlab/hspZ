@@ -1,0 +1,648 @@
+import DocsLayout from "../../layouts/DocsLayout.astro"
+
+<DocsLayout title="Tuning variables" description="The environment variables for measuring and testing hspZ: what each one does, its default, when to touch it, and what was measured." wide>
+
+You can use hspZ without ever opening this page. The variables here are for people who measure
+hspZ on their own hardware, or who want to switch one part of it off to check another.
+
+With one exception, these variables leave the files as they are: every value gives the same HSPs
+and identical output. The exception is [`HSPZ_LAYOUT_FORCE_WORKERS`](#hspz_layout_force_workers),
+which makes `-B 0` choose another plan. The settings that change the HSPs are otherwise all
+options, and [Same output every time](../exactness/#the-settings-that-change-the-hsps) lists them.
+
+The timings on this page compare two ways of doing one step, and each was measured when its
+setting was introduced. Every entry names the version. Since 0.2.0, a default run finds its seed
+hits by the [lossless join](../join/) and needs about a third of the time for human against mouse,
+so the older numbers say little about how long a run takes today.
+
+The values called `check`, and the variables `HSPZ_GATE_SIEVE_COUNT`, `HSPZ_GATE_SIEVE_CHECK` and
+`HSPZ_BUCKET_ORDER_CHECK`, are for debugging. Don't time a run that uses one of them. The source reads some more `HSPZ_`
+variables for its own tests and diagnostics, and this page leaves those out. If a word such as warp, lane, kernel or host is new to you, the
+[glossary](../glossary/#warp) has it.
+
+What happens with a value that a variable doesn't know depends on the variable:
+
+| An unknown value | Variables |
+| --- | --- |
+| stops the run with an error | `HSPZ_REF_BUCKETS`, `HSPZ_REF_BUCKET_SHIFT`, `HSPZ_UNIT_PARTITION`, `HSPZ_UNIT_COST`, `HSPZ_WORKER_CAP`, `HSPZ_SEED_PRODUCERS`, `HSPZ_QUERY_PACK_AHEAD`, `HSPZ_JOIN_PROOF` |
+| is ignored with a warning | `HSPZ_GATE_SIEVE`, `HSPZ_SIEVE_WORDS`, `HSPZ_GATE_SIEVE_MASK`, `HSPZ_FIND_HITS_GROUPS`, `HSPZ_HITS_BUCKETED`, `HSPZ_BUCKET_VOTES`, `HSPZ_SURVIVOR_ORDER`, `HSPZ_SEED_TABLE`, `HSPZ_HOST_PARALLEL`, `HSPZ_JOIN_GATE_ORDER`, and a `HSPZ_FIND_HITS_WARP_MIN_DENSITY` that is not a whole number |
+| is ignored, and nothing is printed | `HSPZ_CHUNK_WALK`, `HSPZ_DEVICE_SEEDS` |
+
+## Dividing the work
+
+[Run on several GPUs](../gpus/#how-the-work-is-divided) describes the usual case. These are the
+exact rules.
+
+GPUs count as one kind when they have the same number of SMs (the GPU's processing units) and the
+same L2 cache, and when their nominal clock rates differ by at most 10%.
+
+When every worker has its own GPU and all of them are of one kind, the work units of the plan are
+divided by estimated load. A unit's load is the length of its reference block times the length of
+its query block. Whole reference blocks go to the worker with the least load, as long as they fit
+into that worker's share. The remaining blocks form one row of work units, and that row is cut so
+that the busiest worker carries as little as possible. The price is at most one extra build of a
+reference block per additional worker.
+
+This division is used only if it makes the busiest worker at least 3% lighter, in hspZ's model,
+than the older rule of 0.0.4 does. The older rule hands out whole blocks first and then cuts the
+rest into runs of neighbouring query blocks with equal numbers of units. Where the gain is below
+3%, the older rule runs unchanged.
+
+In every other case each worker owns whole reference blocks and runs every query block against
+them. That is so with one worker, with workers that share a GPU, and with GPUs of different kinds.
+The longest block goes to the worker with the least work so far, and ties are settled the same way
+every time.
+
+<div className="setting">
+
+### `HSPZ_UNIT_PARTITION`
+
+<p className="default">Values: 0, 1. Default: unset, which follows the rules above.</p>
+
+Forces one of the two ways. `0` gives every worker whole reference blocks, and `1` divides the
+work units. Any other value is an error, and that includes `auto`.
+
+<p className="measured">Measured with 0.0.4, which divided by equal numbers of units, as the wall time of the hspZ run (seeding and filtering) for canonical hg38 × mm39 at `--max-hits 16711680`: 1,400 → 1,233 s (−11.9%) on two RTX 4090s and 718 → 681 s (−5.1%) on four. Other numbers of workers and other GPUs have not been measured, so compare with `HSPZ_UNIT_PARTITION=0` on yours.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_UNIT_COST`
+
+<p className="default">Values: bp, count, hits:PATH. Default: bp.</p>
+
+Chooses how the load of a work unit is estimated when the units are divided.
+
+- `bp` multiplies the length of the reference block by the length of the query block. It needs
+  nothing but the plan, and it is subject to the 3% rule above.
+- `count` gives every worker the same number of units, exactly as 0.0.4 did.
+- `hits:PATH` reads a table written by [`hspZ hits-estimate`](../exactness/#count-the-seed-hits-first)
+  for this exact plan, and takes a unit's seed hits plus 6 for every base of its query block, with
+  a margin of 1%. A table of another plan is an error. A run with `--query-list` refuses it.
+
+A line that starts with `note: unit cost` reports both divisions as modelled, and which one was
+chosen.
+
+<p className="measured">Measured with 0.0.5 on two A100s with 80 GB, `bp` against `count`: an axolotl query of 4 chromosomes and 4 scaffolds against xenTro9 (3 × 8 units) 1,469 → 1,107 s (−24.7%), and HLmyoMyo6 × HLmyoDau2 at 50% (3 × 3 units) 482 → 400 s (−17.1%). Equal numbers fail where units differ a lot in size, such as axolotl chromosomes of 1.7 Gbp next to small scaffolds. A balanced plan (danRer11 × oryLat2, 3 × 2 units) keeps the division by equal numbers.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_WORKER_CAP`
+
+<p className="default">Values: units, bins. Default: units (since 0.1.0).</p>
+
+Limits how many workers a run starts. With `units`, a run that divides work units may start up to
+one worker per unit, so GPUs beyond the number of reference blocks get work too. A run in which
+workers own whole blocks still starts one per block and prints a note about it. Each additional worker on a block
+builds its own copy of that block and needs host memory for it. `bins` goes back to
+at most one worker per reference block, which was the rule before 0.1.0.
+
+<p className="measured">Measured with 0.1.0: hg38 × mm39 on eight A100s, 136.9 → 126.2 s. hg38 has seven blocks, so the eighth GPU had no work before.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_LAYOUT_FORCE_WORKERS`
+
+<p className="default">Value: a number of workers. Default: unset.</p>
+
+With `-B 0`, works out the plan for that many workers on a machine that has fewer GPUs.
+[Choosing a block size](../exactness/#choosing-a-block-size) describes `-B 0`. A plan for another
+number of workers is another plan, so this is the one variable on this page that can change the
+HSPs. The line `layout: auto W=` is always printed when it is in effect.
+
+</div>
+
+## Where the query's seeds are made
+
+| Workers | Default |
+| ---: | --- |
+| 1 | On the host. Up to six threads prepare seeds ahead of the GPU, and where the driver supports it they are sent to the GPU from pinned memory without blocking. |
+| more than 1 | On the GPU. |
+
+<div className="setting">
+
+### `HSPZ_DEVICE_SEEDS`
+
+<p className="default">Values: 0, 1. Default: unset, which follows the table above.</p>
+
+`0` makes the query's seeds on the host and `1` on the GPU, whatever the number of workers. Use it
+for controlled measurements only.
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_SEED_PRODUCERS`
+
+<p className="default">Values: 0 to 64. Default: unset (since 0.1.0).</p>
+
+Sets how the host makes seeds when there is one worker. Unset, there is one single-threaded
+producer per CPU thread, at most six of them and at most 512 MiB of prepared seeds, and they run
+ahead of the GPU. `0` makes one batch at a time and splits it over all threads, as before 0.1.0.
+`1` to `64` fixes the number of producers.
+
+</div>
+
+## The score gate
+
+The sieve is a quick test in front of the exact scoring of the [score gate](../glossary/#score-gate).
+From a copy of the bases that takes two bits per base, each lane works out an upper limit for the
+score of its seed hit, and only the hits it can't reject are scored exactly.
+
+<div className="setting">
+
+### `HSPZ_GATE_SIEVE`
+
+<p className="default">Values: 1, 0, gather, auto. Default: 1 (since 0.1.0).</p>
+
+Turns the sieve on or off. `0` scores every hit exactly, as 0.0.6 did. `gather` loads the
+reference bases for the upper limit through shared memory, where otherwise every lane loads its
+own.
+`auto` does that only when the sorting by reference window (below) is off. With `--time`, a run
+prints `gate sieve: on` with the scores it used, or `off` with the reason.
+
+<p className="measured">Measured with 0.1.0 on work unit 0 of hg38 × mm39. `gather` is faster where memory bandwidth is the limit (an L4 without the sorting by window: 30.5 s against 41.0 s) and slower where it is not (an A100: 19.0 s against 16.0 s).</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_SIEVE_WORDS`
+
+<p className="default">Value: R,L. Default: 4,5.</p>
+
+Sets how far the sieve goes on when one side of a hit is still undecided, counted in words of 32
+bases. Every lane reads 2 words to the right and 3 to the left. A side that is still undecided
+then goes on up to `R` words to the right (2 to 4) and `L` words to the left (3 to 5). `2,3` is
+the first reading alone.
+
+<p className="measured">Measured with 0.1.0 for hg38 × mm39 on an A100, at a time when the sieve still stopped at soft-masked query bases (the next variable): on work unit 0, 1.42% of the hits went on to the exact scoring with `2,3` and 0.023% with `4,5`, and the whole run went 656 → 588 s.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_GATE_SIEVE_MASK`
+
+<p className="default">Values: 0, 1. Default: 0 (since 0.1.0).</p>
+
+Decides whether the sieve knows which query bases are soft-masked or ambiguous. With `0`, a query
+base that is not an uppercase A, C, G or T is stored as G and treated like any other base, and no
+extra table is built. With `1`, the sieve stops at such a base. That is only right if such a base
+ends an extension, so with `1` the sieve is off at an `--xdrop` of 1,000 or more and with IUPAC
+codes other than N in the query. `HSPZ_GATE_SIEVE=gather` and `auto` always keep the extra table.
+
+<p className="measured">Measured with 0.1.0 for hg38 × mm39 on an A100, from `1` to `0`: 0.037% of the hits of work unit 0 go on to the exact scoring where 0.023% did, and still the score gate went 244 → 217 s, the whole run −5.4% and −5.9%, and −6.5% on eight A100s.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_GATE_SIEVE_GUARD`
+
+<p className="default">Value: a number n. Default: 32.</p>
+
+Protects regions where the sieve rejects little, such as long satellite arrays that are not
+masked, from paying for the sieve and the exact scoring both. Every n-th launch of the score gate
+counts how many hits the sieve let through. If that is more than half, the launches up to the next
+count use the exact scoring alone. `0` removes the guard. A run in which it acted prints a line
+that starts with `#sieve guard:`.
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_GATE_SIEVE_COUNT`, `HSPZ_GATE_SIEVE_CHECK`
+
+<p className="default">Value: 1. Default: unset.</p>
+
+Two checks for debugging. Both wait for the GPU after every batch. `COUNT` prints how many hits the sieve passed on to the exact scoring. `CHECK` does that too, then
+computes on the host, for every hit, what the lane decided and what the exact score gate decides,
+and reports any difference from the GPU. `assets/tests/sieve-identity.sh` uses it.
+
+</div>
+
+## Sorting hits by reference window
+
+The score gate reads the reference at the place of every hit. When hits that point into the same
+stretch of the reference are handled together, those reads stay in the GPU's cache. hspZ can
+therefore sort a chunk's hits by reference window before the score gate. The source calls the
+windows buckets.
+
+<div className="setting">
+
+### `HSPZ_REF_BUCKETS`
+
+<p className="default">Values: auto, 1, 0. Default: unset.</p>
+
+Turns the sorting by window on or off. What an unset variable does depends on the sieve:
+
+- With the sieve on (since 0.1.0), the sorting is on whenever a window sized for the sieve's
+  two-bit tables fits into half of the L2 cache. On an A100 or an L4 that is a window of 64 Mbp,
+  and no trial is run. A chunk that the sieve does not handle skips the sorting.
+- With the sieve off, hspZ runs the trial that `auto` runs.
+
+`auto` measures both ways for every reference block a worker sets up, in stretches of at least 3 s
+of which the first second is thrown away. After six stretches it keeps the sorting only if it was
+at least 3% faster, by the median of the three pairs. A trial takes about 20 s of score-gate
+time. Shorter runs, for example queries of 5 Mbp in separate processes, never finish it and
+stay without the sorting, so set `HSPZ_REF_BUCKETS=1` for those on GPUs like the L4. `--time`
+prints the stretches and the decision.
+
+`1` turns the sorting on and `0` turns it off. GPUs whose L2 cache can't hold the smallest window,
+such as the T4, stay without it.
+
+<p className="measured">Measured with 0.1.0 on an A100, sieve on: GPU time of work unit 0 of hg38 × mm39 16.3 → 12.9 s, and the whole run 924 → 773 s. Measured with 0.0.4 for hg38 × mm39 on one GPU, before the sieve existed: the sorting is faster where less memory traffic lets a power-limited GPU raise its clock (L4: −6.5% for the whole run) and slower where the GPU already runs near its top clock (RTX 4090: +3.7%).</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_REF_BUCKET_SHIFT`
+
+<p className="default">Values: 16 to 31. Default: worked out from the L2 cache.</p>
+
+Fixes the window at 2^shift bytes and turns the sorting on, unless `HSPZ_REF_BUCKETS=0` is set. A
+shift that would need more than 32 windows for a reference block is an error.
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_HITS_BUCKETED`
+
+<p className="default">Values: 1, 0, check, check:N. Default: 1 (since 0.1.0).</p>
+
+Decides how a batch's hits get into window order.
+
+With `1` they are written there directly from the seeds. For that, hspZ keeps the number of hits
+per window for every possible seed, in 4 bytes each on the GPU, plus rows of window edges for the
+seeds with more than 14 hits in one window. The steps that write the hits in seed order, count
+them and move them are then not needed.
+
+With `0` the hits are written in seed order, then counted and moved. hspZ also does
+this by itself with `--paired`, with `HSPZ_FIND_HITS_GROUPS=0`, with `HSPZ_SURVIVOR_ORDER=raw`,
+with more than eight windows, with a seed pattern that looks at more than 12 positions, and with
+the diagnostics that print hits in an order (`--dump-raw`, the census of hits, and
+`HSPZ_BUCKET_ORDER_CHECK`).
+
+`check` runs both and compares the hits of every window on the host, and `check:N` does so for the
+first N batches.
+
+<p className="measured">Measured with 0.1.0 for hg38 × mm39 on an A100, from `0` to `1`: writing and sorting the hits 180 → 100 s of GPU time, the whole run −15.7% and −16.2%, and −14.9% on eight A100s.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_BUCKET_VOTES`
+
+<p className="default">Values: match, loop. Default: match (since 0.1.0).</p>
+
+Chooses how the two kernels of the sorting find out which lanes of a warp share a window. `match`
+uses one instruction per warp that compares the values of all lanes. `loop` takes one
+[vote](../glossary/#vote) per window, which was the only way before 0.1.0. Both write the
+same buffers.
+
+<p className="measured">Measured with 0.1.0 for hg38 × mm39 on an A100: the sorting 147 → 127 s of GPU time, the whole run −3.5%, and −3.2% on eight A100s.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_SURVIVOR_ORDER`
+
+<p className="default">Values: slots, raw. Default: slots (since 0.1.0).</p>
+
+Sets the order in which the hits that passed the score gate reach the extension, for a batch that
+was sorted by window. With `slots` they come in window order, straight from the bits the gate set.
+The sorting then doesn't have to write each hit's original number, and nothing is sorted back. With `raw` they are mapped back to the order from before the sorting and
+sorted. The output is the same, because the host sorts the HSPs of every batch anyway.
+`--dump-raw`, the census of hits (a diagnostic) and `HSPZ_BUCKET_ORDER_CHECK` use `raw`.
+
+<p className="measured">Measured with 0.1.0 for hg38 × mm39 on an A100: the whole run −5.2% and −5.3%, and −3.3% on eight A100s.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_BUCKET_ORDER_CHECK`
+
+<p className="default">Value: a number n. Default: unset.</p>
+
+A check for debugging. For the first n batches, the hits and their
+original numbers as the sorting wrote them are copied to the host, which checks that the sorting
+moved hits between windows only and kept their order inside each window, and that the restored
+order of the hits that passed is ascending. A violation prints a line that starts with
+`#bucket-check-violation`.
+
+</div>
+
+## Finding seed hits by lookup
+
+These variables belong to the route on which the query's seeds are looked up in the reference's
+seed table. Algorithm pages [C](../algorithm/hit-discovery/) and [D](../algorithm/score-gate/)
+describe that route.
+
+<div className="setting">
+
+### `HSPZ_FOLD`
+
+<p className="default">Values: 1, 0, check. Default: 1 (since 0.1.1).</p>
+
+Turns the transition fold on or off. Normally a query position is looked up 13 times with the
+default pattern:
+once as it is, and once for each of its 12 positions changed by a transition. With the fold, the
+GPU builds a second seed table for the reference block in which every seed also lists the places
+of its 12 one-transition variants. The query is then looked up once per position, and a batch has
+the same hits.
+
+The second table takes 13 times the memory of the list of positions, 8 to 10 GiB for a block of
+hg38. It is built only where `--max-hits` hits still fit next to it. A batch with `--max-hits`
+hits or more is run on the plain tables. The fold is given up for a reference block when a chunk
+needs its memory, or when more than a quarter of the batches are such batches.
+
+The fold is off with `--notransition`, `--paired`, `--dump-raw` and `--hit-stats`, with seed
+patterns that look at more than 12 positions, and wherever `HSPZ_HITS_BUCKETED` is not in effect.
+`--time` prints what was built, or why not. `0` turns it off. `check` compares every table built
+on the GPU with one built on the host and stops at the first difference, which is for debugging.
+
+<p className="measured">Measured with 0.1.1 for hg38 × mm39 on one A100, without `--time`: 376.2 → 334.5 s.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_FOLD_RUN`
+
+<p className="default">Values: 1, 2, 4, 8, 16, 32. Default: 4 (since 0.1.1).</p>
+
+Sets how many folded seeds a warp takes in the kernels that write a batch's hits in window order.
+A folded seed has 13 times the hits of a plain one. This variable is for measurements too.
+
+<p className="measured">Measured with 0.1.1 on an A100, the writing kernel on work unit 0: 2,026 ms with 32, 1,313 ms with 4 and 1,653 ms with 1.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_FOLD_COUNT`
+
+<p className="default">Values: 1, 0. Default: 1 (since 0.1.2).</p>
+
+Chooses how the hits of a folded batch are counted. With `1`, the building of the fold also
+records every seed's hits per reference window next to its table. One kernel then adds them up
+for each group of four seeds and each window, in the form the writing kernel reads. The batch's
+total is the running sum of those numbers. It is saturated, so a batch with more than 2^32 hits is
+still recognised as too large. With `0` the three kernels of 0.1.1 run: a count per seed, its
+running sum, and the counts per group and window. The hits are the same.
+
+<p className="measured">Measured with 0.1.2 on an A100: the counting on work unit 0 takes 124 ms of GPU time against 215 ms, and hg38 × mm39 on one A100 326.2 → 322.2 s without `--time`.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_FIND_HITS_GROUPS`
+
+<p className="default">Values: 1, 0, check. Default: 1 (since 0.1.0).</p>
+
+Chooses the kernel that turns seeds into hits. With `1`, a warp takes 32 consecutive seeds
+and has four rounds of reference positions on their way at once. With `0`, there is one thread or
+one warp per seed. `check` runs both for every chunk, compares every hit on the host and stops at
+the first difference.
+
+<p className="measured">Measured with 0.1.0 for hg38 × mm39 on an A100: this kernel 135 → 73 s, the whole run −7.8%.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_FIND_HITS_WARP_MIN_DENSITY`
+
+<p className="default">Value: a number n. Default: 8.</p>
+
+The mean number of hits per seed from which a launch gives every seed a whole warp. Below it,
+a seed gets a single thread. It was 16 before 0.0.5, and `0` sends every launch to the warp kernel. Since 0.1.0
+it is used only with `HSPZ_FIND_HITS_GROUPS=0` and by `--paired`. Step [C.4](../algorithm/hit-discovery/#c-mapping) has the background.
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_CHUNK_WALK`
+
+<p className="default">Value: full. Default: unset, which is the sparse method.</p>
+
+Brings back how chunks were cut before 0.0.4, when the whole array of running hit counts was
+copied to the host for every batch above `--max-hits`. It exists only so that the older
+method can be brought back if the newer one were ever in doubt.
+
+</div>
+
+## Extension
+
+<div className="setting">
+
+### `HSPZ_DIAGONAL_RUNS`
+
+<p className="default">Values: auto, 1, 0, check. Default: unset (since 0.1.3).</p>
+
+Overrides the option `--diagonal-runs`. That option is for close genomes, where every seed of an
+aligned stretch grows into the same HSP. It extends hits that follow one another on one diagonal once. A hit is
+skipped when its neighbour one base back on the same diagonal also passed the score gate in the
+same chunk and the base between the two scores above zero, because it would give that neighbour's
+HSP. The hits that passed are entered into a table on the GPU, which takes 8 to 32 MiB per
+worker. For every hit the table is asked for its neighbour and the answer is proven, and the
+extension kernel skips the marked hits.
+
+- Unset: the option decides, and without the option nothing is skipped.
+- `auto`: what the option asks for. A chunk takes this route when the chunk before it had more
+  than 4,096 hits that passed.
+- `1`: every chunk takes it.
+- `0`: no chunk takes it, and every hit that passed is extended.
+- `check`: every chunk is extended both ways and the host compares what it would keep of the two.
+  The report then has a line that starts with `diagonal runs check:`.
+
+The output is the same in every case. That is proven for a threshold of 0 or more, so since 0.2.0
+a run with `--hspthresh` below 0 that would use the table stops with a message. With this route,
+`#raw HSPs` counts the HSPs that were made, which is fewer between close genomes and depends on
+how the chunks fall. `--dump-raw`, `--hit-stats` and `--paired` extend every hit that passed.
+
+`HSPZ_DIAGONAL_TABLE_BITS`, a value from 12 to 27 with a default of 22, limits the number of
+entries in the table.
+
+<p className="measured">Measured with 0.1.3. `auto` for hs1 × HLpanTro7 with `--hspthresh 4500 -D`, on one A100 and without `--time`: 454.5 → 445.2 s, and 2.0 billion HSPs made become 538 million. `1` for hg38 × mm39: 0.5% slower.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_TAIL`
+
+<p className="default">Values: 1, 0. Default: 1 (since 0.1.2).</p>
+
+Chooses how the accepted HSPs of a chunk are collected. With `1`, the extension is launched with
+one warp per hit that passed, up to its usual size. For a chunk with at most 4,096 such hits,
+their results are copied to the host, which keeps those with a positive score in their order. The
+GPU then doesn't have to scan the finished flags, add offsets and pack the results. With
+`--hspthresh` below 2 every chunk takes the GPU route. `0` does it as 0.1.1 did.
+
+<p className="measured">Measured with 0.1.2 for hg38 × mm39: 136,908 of 148,430 chunks are that small, and on one A100 the run went 325.0 → 322.2 s without `--time`.</p>
+
+</div>
+
+## Work on the host
+
+<div className="setting">
+
+### `HSPZ_SEED_TABLE`
+
+<p className="default">Values: partitioned, rounds, two-pass. Default: partitioned (since 0.1.0).</p>
+
+Chooses how the host builds the seed table of a reference block. The tables are identical in all
+three cases.
+
+- `partitioned` sorts positions into parts by the first bases of their seed and sorts every part
+  inside the CPU's cache. A block's pairs, 8 bytes per position, are held all at once where the
+  host's memory allows, and in rounds otherwise.
+- `rounds` always works in rounds, of at most 512 MiB or the size of the old builder's counting
+  tables, whichever is larger.
+- `two-pass` is the builder of the 0.0 releases.
+
+<p className="measured">Measured with 0.1.0 for hg38 × mm39 on eight A100s: 7 to 9 s → 1 s per worker, and the run 100 → 91 s.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_QUERY_PACK_AHEAD`
+
+<p className="default">Values: 1, 0. Default: 1 (since 0.1.0).</p>
+
+With `1`, the query block of the next work unit is packed on a thread while the current unit
+runs, provided the host has memory for one more packed block per worker next to the reference
+block that is prepared ahead. With `0`, each block is packed when its unit starts.
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_QUERY_PACK_CACHE`
+
+<p className="default">Values: 1, 0. Default: 1 (since 0.1.2).</p>
+
+With `1`, every packed query block is kept until the end of the run, so a block is packed once,
+where it would otherwise be packed for every reference block it meets. This is on only together with
+`HSPZ_QUERY_PACK_AHEAD`, and only where the host has memory for all of the run's query blocks at
+once next to everything else. With `0`, every unit packs its block, as in 0.1.1.
+
+<p className="measured">Measured with 0.1.2 for hg38 × mm39 on one A100: packing 5.3 → 0.8 s of host time, the run 327.0 → 322.5 s without `--time`, and the peak memory of the process 11.5 → 20.0 GB.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_LEAN_BATCHES`
+
+<p className="default">Values: 1, 0. Default: 1 (since 0.1.1).</p>
+
+Decides when the host does its work between two batches. With `1`, it sends the next batch's
+seeds to the GPU, and sorts the previous batch's HSPs and removes their duplicates, while the
+kernels of the current batch are waiting in the queue. With `0`, it does this between batches, as
+in 0.1.0. `--dump-raw` keeps the sorting inside its batch.
+
+<p className="measured">Measured with 0.1.1 for hg38 × mm39 on one A100, without `--time`: 381.8 → 376.5 s.</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_SETTLE_THREAD`
+
+<p className="default">Values: 1, 0. Default: 1 (since 0.1.3).</p>
+
+Decides where a batch's HSPs are sorted and their duplicates removed. With `1`, a thread of its own
+does it, in the order in which the batches ran and one chunk at a time. A chunk with 262,144 HSPs
+or more is sorted on the worker's threads. The loop over the batches waits for a sort only when
+two batches are already waiting. With `0`, the loop's own thread does it while the GPU runs the
+next batch's score gate, as in 0.1.1. `--dump-raw` and `HSPZ_LEAN_BATCHES=0` keep the sorting
+inside its batch.
+
+<p className="measured">Measured with 0.1.3 on one A100, without `--time`. It matters where batches bring back many HSPs (hs1 × HLpanTro7, the T2T chimpanzee, with `--hspthresh 4500 -D`: 479.5 → 456.8 s, with the GPU busy for 91.0% of the run, up from 86.5%) and hardly where they bring back few (hg38 × mm39: 322.2 → 322.0 s).</p>
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_HOST_PARALLEL`
+
+<p className="default">Values: 1, 0. Default: 0.</p>
+
+With `1`, plain FASTA files are read and prepared on the run's threads (`--threads`, with at most
+16 threads reading), and the HSPs that the join found for a strand are handed to their chunks on
+the sorting thread while the GPU does its next work. With `0`, or unset, a plain FASTA is read on
+one thread. The HSPs are the same either way.
+
+</div>
+
+<div className="setting">
+
+### `HSPZ_HOST_TRACE`
+
+<p className="default">Value: 1. Default: unset (since 0.1.1).</p>
+
+Prints one line that starts with `host trace:` at the end of a run. It gives the number of batch
+calls and the time the host spent in them, split into waiting for the GPU, host work while
+kernels were queued, and host work with nothing queued, summed over the workers. It works without
+`--time`. That matters because the measuring that `--time` does is itself host work between
+kernels, about 6% of a whole-genome run on one GPU.
+
+</div>
+
+## The join
+
+<div className="setting">
+
+### `HSPZ_JOIN_PROOF`
+
+<p className="default">Values: two, matrix, matrix-soft. Default: two.</p>
+
+Chooses how the [lossless join](../join/) tests a hit. Unset, empty and `two` all give the default
+test in two steps. `matrix` replaces the first step with one made of a GPU's bit-matrix
+instructions, and is accepted only in a build with the feature `join-matrix-native`.
+`matrix-soft` does the same without those instructions, slowly, for tests on a GPU that lacks
+them, and is accepted only in a build with the feature `join-matrix`. Any other value stops the
+run with a message that names it. Every form keeps every hit that could pass the score gate, so
+the files are the same.
+
+</div>
+
+<div className="setting">
+
+### Variables for testing the join
+
+<p className="default">Default: all unset.</p>
+
+These variables limit sizes or fix an order, so that a test can reach what happens when a limit
+is passed. None of them changes the files.
+
+| Variable | What it does |
+| --- | --- |
+| `HSPZ_JOIN_ENTRIES=<n>` | Limits the entries in one part of the seed table of a query strand. At least 1. |
+| `HSPZ_JOIN_GATHERED=<n>` | Limits the hits that are collected before they are extended. At least 1, and refused above 67,108,864. |
+| `HSPZ_JOIN_ROOM=<n>` | Limits the hits one launch may write. At least 32. |
+| `HSPZ_JOIN_RUNS=0` | Turns the join's table of diagonal runs off, so every collected hit is extended. Any other number leaves it on. |
+| `HSPZ_JOIN_SLICE=<n>` | Sets the rounds in one slice of a launch. At least 1. |
+| `HSPZ_JOIN_WINDOW_WORDS=<n>` | With `--join-windows`, cuts a window of at most that many seeds, with entries behind every cut. At least 1. |
+| `HSPZ_JOIN_GATE_ORDER=grid\|list` | `grid` is the default. `list` takes one run of neighbouring hits per block. Unset, empty and any other value use `grid`, the last with a warning. |
+| `HSPZ_CONTEXT_DIGEST=1` | Copies every hit that passed to the host and adds `digest=` to the join's line in the report. Only `1` counts. |
+
+</div>
+
+</DocsLayout>

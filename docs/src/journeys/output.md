@@ -1,4 +1,4 @@
-# Accepted HSPs become LASTZ segments
+# Output: from accepted HSPs to the lines of a segments file
 
 <!-- @source: src/gpu/mod.rs::tail_lean -->
 <!-- @source: src/hsp.rs::dedup_and_order -->
@@ -9,93 +9,98 @@
 <!-- @source: src/run.rs::Emitter::emit_unit -->
 <!-- @source: src/partition.rs::Partitioner::plan -->
 
-## G.1 — Compact accepted HSPs
+## G.1 Collect the accepted HSPs
 <!-- @id: g-compact -->
-WHAT GOES IN: Materialized SegmentPairs and their done flags, one per survivor in survivor order.
-WHAT HAPPENS: The device scans the done flags and copies accepted records into increasing materializer order, and the host receives only the active prefix. A chunk of at most 4,096 survivors skips all of it (0.1.2): the host copies the survivors' records as E.5 left them and keeps those with a positive score, which are exactly the accepted ones (an accepted record holds its truncated score, at least the threshold; a rejected one holds 0), in the same order. With `--hspthresh` below 2 every chunk takes the device path.
-WHAT COMES OUT: A dense vector of raw accepted HSPs for one MAX_HITS chunk.
-INVARIANT: Compaction changes storage density, never the relative order of accepted records; both paths give the same vector.
+IN SHORT: The accepted HSPs of a chunk are gathered into one list, in the order in which they were extended.
+WHAT GOES IN: The HSP array and its flags (E.5), one entry per hit that passed, in that order.
+WHAT HAPPENS: The GPU makes a running sum over the flags and copies the accepted HSPs next to each other, in the order of the extension. The host receives only the part in use. A chunk with at most 4,096 hits that passed skips all of this (since 0.1.2): the host copies the entries as E.5 left them and keeps those with a positive score. These are exactly the accepted ones, because an accepted entry holds its score with the fraction cut off, which is at least the threshold, and a rejected one holds 0. With `--hspthresh` below 2 every chunk takes the route over the GPU.
+WHAT COMES OUT: The accepted HSPs of one chunk, before duplicates are removed.
+INVARIANT: Both routes give the same list, in the same order. Collecting only changes how tightly the HSPs are stored.
 
 ```mermaid
 sequenceDiagram
-    participant H as Materialized HSPs
-    participant D as Done scan
-    participant C as Stable compactor
-    participant R as Raw accepted HSPs
-    H->>C: candidate records
-    D->>C: inclusive accepted ranks
-    C-->>R: accepted records in order
-    H-->>R: at most 4,096 survivors: copied, positive scores kept
+    participant H as HSP array
+    participant D as Sum over flags
+    participant C as Collecting
+    participant R as Accepted HSPs
+    H->>C: every entry
+    D->>C: rank of each accepted HSP
+    C-->>R: accepted HSPs, in order
+    H-->>R: up to 4,096 hits: copied, positive scores kept
 ```
 
-## G.2 — Reproduce oracle deduplication
+## G.2 Remove duplicates as KegAlign does
 <!-- @id: g-dedup -->
-WHAT GOES IN: Raw accepted HSPs from one chunk and strand.
-WHAT HAPPENS: A stable diagonal sort makes equivalent runs adjacent; unique-copy compares each record with the previous input record. Since 0.1.3 a pass does this on a thread of its own: the batch loop hands it each batch's chunks and goes on, and the thread settles them in the order they were sent, one chunk at a time. A chunk of 262,144 HSPs or more is sorted on several threads, which gives the same sequence because two HSPs that tie in either order are the same record.
-WHAT COMES OUT: One survivor for each oracle equivalence run.
-INVARIANT: Comparing with the last kept record instead would be wrong because containment is not transitive; where the sort runs, and on how many threads, changes no record and no order.
+IN SHORT: HSPs on one diagonal that are copies of each other or contain each other are reduced to one, by exactly the rule KegAlign uses.
+WHAT GOES IN: The accepted HSPs of one chunk and one strand.
+WHAT HAPPENS: A sort by diagonal that keeps the order of equal HSPs brings such HSPs next to each other. Then each HSP is compared with the one before it in that sorted list, and it is dropped if the two lie on one diagonal and one contains the other. Since 0.1.3 a thread of its own does this: the loop over the batches hands it the chunks of every batch and goes on, and the thread works through them in the order they were sent, one chunk at a time. A chunk with 262,144 HSPs or more is sorted on several threads. That gives the same list, because two HSPs that the sort could swap are the same HSP.
+WHAT COMES OUT: One HSP for each series of HSPs that are copies of each other or contain each other.
+INVARIANT: The comparison is with the HSP just before in the sorted list, kept or not. Comparing with the last kept one would be wrong, because two HSPs that do not touch can both lie inside a third. Where the sort runs, and on how many threads, changes no HSP and no order.
 
 ```mermaid
 sequenceDiagram
-    participant R as Raw HSPs
-    participant S as Diagonal stable sort
-    participant U as Previous-input dedup
+    participant R as Accepted HSPs
+    participant S as Sort by diagonal
+    participant U as Compare with the one before
     participant K as Kept HSPs
-    R->>S: diagonal, ref start, len, score
-    S->>U: adjacent contained runs
-    U-->>K: first item of each run
+    R->>S: diagonal, reference start, length, score
+    S->>U: duplicates lie side by side
+    U-->>K: the first of each series
 ```
 
-## G.3 — Put survivors in LASTZ order
+## G.3 Sort into the order LASTZ expects
 <!-- @id: g-lastz-order -->
-WHAT GOES IN: Deduplicated SegmentPairs.
-WHAT HAPPENS: A second stable sort orders query start, reference start, length, then descending score.
-WHAT COMES OUT: LASTZ query-major segment order.
-INVARIANT: Sort stability and unsigned wrapping diagonal semantics are part of byte parity.
+IN SHORT: The HSPs that are left are sorted by where they start in the query.
+WHAT GOES IN: The HSPs after G.2.
+WHAT HAPPENS: A second sort orders them by query start, then reference start, then length, then score with the highest first. It also keeps the order of equal HSPs.
+WHAT COMES OUT: The HSPs in the order of a segments file.
+INVARIANT: Both sorts keep the order of equal entries, and a diagonal is computed in unsigned numbers that wrap around. Both are needed for output identical to KegAlign's.
 
 ```mermaid
 sequenceDiagram
     participant K as Kept HSPs
-    participant L as LASTZ stable sort
-    participant O as Ordered segments
-    K->>L: query/ref/len/score keys
-    L-->>O: query-major order
+    participant L as Sort for LASTZ
+    participant O as Ordered HSPs
+    K->>L: query start, reference start, length, score
+    L-->>O: by query start first
 ```
 
-## G.4 — Convert to chromosome coordinates
+## G.4 Turn block positions into chromosome positions
 <!-- @id: g-coordinates -->
-WHAT GOES IN: Block-relative SegmentPairs, chromosome tables, and strand.
-WHAT HAPPENS: Upper-bound lookup finds each chromosome; starts become one-based and ends remain inclusive. Minus records are traversed in reverse.
-WHAT COMES OUT: Eight numeric/text fields for each `.segments` line.
-INVARIANT: Coordinate conversion never stitches across the `&` separator between chromosomes.
+IN SHORT: A position inside a block becomes a chromosome name and a position on that chromosome.
+WHAT GOES IN: The HSPs with positions inside their blocks, the tables of starts (A.2), and the strand.
+WHAT HAPPENS: A search in the table of starts finds the chromosome of each HSP. Starts become one-based, and ends stay inclusive. For the minus strand the HSPs are taken from the last to the first.
+WHAT COMES OUT: The eight fields of each line of a segments file.
+INVARIANT: The conversion never joins positions across the `&` between two chromosomes.
 
 ```mermaid
 sequenceDiagram
     participant H as Ordered HSPs
-    participant C as Chr tables
-    participant R as Record converter
-    participant T as Segment text
-    H->>R: block-relative start + extent
-    R->>C: upper-bound chromosome lookup
-    C-->>R: name + block offset
-    R-->>T: 1-based inclusive fields
+    participant C as Tables of starts
+    participant R as Conversion
+    participant T as Lines
+    H->>R: start and length inside the block
+    R->>C: which chromosome holds this position?
+    C-->>R: name, and where it starts in the block
+    R-->>T: one-based, end included
 ```
 
-## G.5 — Emit deterministic files or one archive
+## G.5 Write the files, or one archive
 <!-- @id: g-emit -->
-WHAT GOES IN: Completed WorkUnits arriving in any GPU completion order.
-WHAT HAPPENS: Ordinals are replayed; optional diagonal partitioning runs before a directory or reproducible tar sink writes non-empty entries. With `--query-list`, every job has its own ordinal cursor, `-D` history and sink.
-WHAT COMES OUT: `tmp<n>.block<q>.r<r>.{plus,minus}[.splitN].segments` files.
-INVARIANT: Worker completion order never changes filenames, partition history, archive entry order, or bytes.
+IN SHORT: Work units can finish in any order, but their files are written in the order of the plan.
+WHAT GOES IN: Finished work units, in whatever order the GPUs finish them.
+WHAT HAPPENS: A finished unit waits until every unit before it has been written. With `-D` the HSPs are then split along their diagonals. A folder, or an archive with fixed timestamps, receives every entry that has at least one line. With `--query-list` every query has its own place in the order, its own state for `-D`, and its own output.
+WHAT COMES OUT: The files `tmp<n>.block<q>.r<r>.{plus,minus}[.splitN].segments`.
+INVARIANT: The order in which workers finish never changes a file name, the splitting by `-D`, the order of the entries in an archive, or a byte.
 
 ```mermaid
 sequenceDiagram
-    participant W as Completed WorkUnits
-    participant O as Ordinal buffer
-    participant P as Optional partitioner
-    participant S as Output sink
-    W->>O: out-of-order results
-    O->>P: next ordinal only
-    P-->>S: whole or split records
-    S-->>S: directory or reproducible tar
+    participant W as Finished work units
+    participant O as Waiting for their turn
+    participant P as Split with -D
+    participant S as Folder or archive
+    W->>O: results in any order
+    O->>P: only the next unit of the plan
+    P-->>S: whole, or split along diagonals
+    S-->>S: entries with at least one line
 ```

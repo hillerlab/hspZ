@@ -1,0 +1,127 @@
+import DocsLayout from "../../layouts/DocsLayout.astro"
+
+<DocsLayout title="The lossless join" description="How a run finds its seed hits since 0.2.0, what that costs in GPU memory, and what the lines it prints mean.">
+
+Since 0.2.0 a run finds its [seed hits](../glossary/#seed-hit) in a new way, which we call the
+lossless join. You don't have to turn it on, and the files are the same as without it. This page is
+for when you want to know what it does to time and memory, or when a run prints a line that begins
+with `hspz lossless join:`.
+
+## What it does
+
+Before 0.2.0, hspZ looked up every seed of the query in the reference's seed table and then read
+the reference around each seed hit to score it. Between distant genomes nearly all of those hits
+fail the [score gate](../glossary/#score-gate), so most of that reading led to nothing.
+
+The join lists the seeds of the query as well and brings the two lists together, seed by seed.
+Beside every entry of both lists it stores the 128 bases around that position. From the stored
+bases it works out the highest score that an extension of a hit could reach. If that is below the
+threshold, the hit is dropped, and neither genome has to be read for it. Every other hit goes on
+to the score gate and the extension, as before.
+
+It is called lossless because it drops only hits that would have failed anyway.
+[I. The join](../algorithm/join/) goes through the steps.
+
+## How much faster a run gets
+
+The gain is largest where the score gate rejects nearly all hits, which is the case between distant
+genomes.
+
+| Genomes and options | Without the join | 0.2.0 with the join |
+| --- | ---: | ---: |
+| hg38 × mm39 | 322.1 and 322.5 s (0.1.3) | 113.3 and 112.4 s |
+| hs1 × HLpanTro7 (the T2T chimpanzee), with the primate repeat mask, `--hspthresh 4500 -D` | 452.4 s (0.1.3) | 184.9 and 183.9 s |
+| the same pair without that mask (87,470,206 HSPs) | 502.4 s (0.1.3) | 219.4 and 218.6 s |
+| hg38 × mm39, `--seed 14of22` | 136.5 s (0.2.0 with `--no-join`) | 64.4 s |
+
+All rows are from one A100 with 80 GB, with 48 CPU threads on the socket the GPU is attached to and
+without `--time`. The two sides of a row ran in turn within one job, and both wrote identical
+files.
+
+We have not yet measured 0.2.0 on more than one GPU, on close pairs other than human and
+chimpanzee, or for speed on a GPU with less than 24 GB.
+
+## The GPU memory it needs
+
+For every seed position of a reference block, the join keeps 32 bytes of stored bases on the GPU,
+next to the block's seed table and its own working space. For hg38 × mm39
+that raises the peak from 14.6 to 20.8 GiB, and for the masked hs1 × HLpanTro7 pair from 16.0
+to 25.3 GiB.
+
+A run adapts to the memory it finds. It takes one reference block at a time, and if the stored
+bases of a block don't fit next to room for `--max-hits` hits, it keeps them for one share of the
+seeds at a time. The options call such a share a window. hspZ tries 1, 2, 4, 8 and 16 windows in
+that order and takes the first number that fits. On a small GPU that can mean several windows, a
+query's seed table cut into many parts, or a block that runs without the join. An L4 with 24 GB takes
+275.2 s for hg38 × mm39 this way, at a peak of 16.5 GiB, against 1,115.2 s with `--no-join`.
+
+The join's working space grows with the seed pattern and with the query block. It is 0.25 GiB for
+a pattern that looks at 12 positions and 4 GiB for one that looks at 14, plus up to 0.5 GiB for
+the query block.
+
+## When a run does not use it
+
+Wherever the join can't be used, a run finds its seed hits by lookup, as every run did before
+0.2.0, for the whole run or for one reference block. It writes the same files and takes longer,
+and it tells you in one line on standard error:
+
+```text
+hspz lossless join: not used in this run (...)
+hspz lossless join: not used for the reference block N (...)
+```
+
+The text in parentheses gives the reason. A whole run goes without the join in these cases:
+
+- with `--index`, `--paired`, `--cpu-only`, `--hit-stats` or `--dump-raw`,
+- with a seed pattern of more than 32 bases,
+- with an `--xdrop` outside 0 to 1,048,576, or an `--hspthresh` below 0 or above 1,073,741,824,
+- with `--ambiguous` scores above zero, or a scoring matrix for which the join can't compute its
+  upper limit,
+- with a reference block of more than 4,293,918,720 bases.
+
+A single block goes without it when its tables don't fit on the GPU next to the join's working
+space and room for `--max-hits` hits, even in 16 windows.
+
+## Options
+
+| Option | What a run does |
+| --- | --- |
+| none | Uses the join wherever it applies, as described above. |
+| `--join` | Requires the join. A run that can't use it stops with the reason. |
+| `--no-join` | Never uses the join. |
+
+With `--join` a run does not adapt. Each of the cases in the list above stops it with a message
+that names the case, some of them before any work on the GPU. If its tables don't fit, it stops as
+well. Where hspZ's own check doesn't see the shortage, you get the driver's out-of-memory error
+instead: a pattern that looks at 14 positions, for example, needs 4 GiB more than that check
+counts.
+
+Three more options work only together with `--join`. They change what is on a GPU at one time,
+and the output stays the same.
+
+| Option | What it does | GPU memory |
+| --- | --- | --- |
+| `--join-merge BASES` | Treats consecutive reference blocks of up to that many bases as one, so that all hits of a seed are one list across those blocks. The default, 0, takes every block by itself. | The tables of the merged blocks are on the GPU together. |
+| `--join-windows W` | Keeps the stored bases for one of `W` shares (windows) of the seeds at a time. `W` is at most 64, and 0 or 1 keeps all of them. | The stored bases shrink to about 1/`W`. |
+| `--join-deal query` | With several workers and merged blocks, gives every worker the whole reference and a share of the query. It needs `--join-merge`, and with `--gpus 1` it changes nothing. The default, `reference`, divides the work [as usual](../gpus/#how-the-work-is-divided). | Every GPU holds the whole reference. |
+
+Merged blocks are kept apart by a symbol that ends every extension. hspZ adds up the score of an
+extension in a 32-bit number. With very large scores, or with a very long stretch that has no
+such symbol in it, that sum could pass 2^31 once blocks are merged. A run that finds this possible
+prints one line, `hspz lossless join: blocks not merged`, and takes the blocks one by one and
+without windows. The output is the same and the run is slower. A run without `--join-merge` keeps
+its windows.
+
+One number in the report changes with the join, while the files stay as they are: `#raw HSPs`
+counts the HSPs that were made before duplicates are removed, and with the join fewer are made.
+
+## A second form of the test
+
+Before the join scores a candidate hit, it tests whether the hit can reach the threshold at all.
+The default build does that test in two steps and runs on every GPU that 0.1.3 ran on. A build with
+the feature `join-matrix-native` has another form of the first step, which uses a GPU's bit-matrix
+instructions. You select it for a run with `HSPZ_JOIN_PROOF=matrix`. It needs `sm_80` or later, and the
+feature can't be built for `sm_75` (a T4) or for ZLUDA. [Install](../install/#the-matrix-test-of-the-join) shows how to
+build it.
+
+</DocsLayout>

@@ -1,0 +1,22 @@
+---
+import DocsLayout from "../../../layouts/DocsLayout.astro"
+import AlgorithmJourney from "../../../components/AlgorithmJourney.astro"
+import journey from "../../../journeys/join.md?raw"
+import { withBase } from "../../../lib/site"
+---
+
+<DocsLayout title="I. The join" description="How a run finds its seed hits since 0.2.0: from two lists of seeds, with a test that drops most hits before either genome is read for them." wide>
+  <p>
+    When seed hits are found by lookup (pages C and D), every hit makes the GPU read the reference at
+    a place of its own, and between distant genomes nearly all of those reads are for hits that fail
+    the score gate. The join avoids those reads by storing the bases around every seed position
+    next to the seed lists, and from those stored bases it proves, for most hits, that they can't reach the
+    threshold.
+  </p>
+  <p>
+    It is called lossless because a hit is dropped only when its exact score is below the threshold.
+    A run takes one strand of a query block at a time. <a href={withBase("docs/join/")}>The lossless join</a>
+    is the guide: what the join saves, what it costs in GPU memory, and when a run doesn't use it.
+  </p>
+  <AlgorithmJourney markdown={journey} />
+</DocsLayout>

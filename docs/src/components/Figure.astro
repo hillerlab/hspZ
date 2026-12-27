@@ -1,0 +1,24 @@
+---
+import { withBase } from "../lib/site"
+
+interface Props {
+  /** File name in public/figures, without ".svg". A second file, "<name>-dark.svg", is shown on the dark page. */
+  name: string
+  /** What the drawing shows, for readers who do not see it. */
+  alt: string
+  width: number
+  height: number
+}
+
+const { name, alt, width, height } = Astro.props
+---
+
+<figure class="figure">
+  <a class="figure-light" href={withBase(`figures/${name}.svg`)} title="Open the drawing at full size">
+    <img src={withBase(`figures/${name}.svg`)} {alt} {width} {height} loading="lazy" />
+  </a>
+  <a class="figure-dark" href={withBase(`figures/${name}-dark.svg`)} title="Open the drawing at full size">
+    <img src={withBase(`figures/${name}-dark.svg`)} {alt} {width} {height} loading="lazy" />
+  </a>
+  {Astro.slots.has("default") && <figcaption><slot /></figcaption>}
+</figure>

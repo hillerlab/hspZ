@@ -1,34 +1,148 @@
 ---
 import DocsLayout from "../../../layouts/DocsLayout.astro"
-import AlgorithmJourney from "../../../components/AlgorithmJourney.astro"
-import tour from "../../../journeys/tour.md?raw"
+import Figure from "../../../components/Figure.astro"
+import GrowHit from "../../../components/GrowHit.tsx"
+import { withBase } from "../../../lib/site"
+
+const page = (name: string) => withBase(`docs/algorithm/${name}/`)
+const word = (id: string) => withBase(`docs/glossary/#${id}`)
 ---
 
 <DocsLayout
-  title="10-minute algorithm tour"
-  description="Seven small views from whole-genome context to deterministic LASTZ-compatible output."
-  wide
+  title="The idea in one figure"
+  description="What hspZ does between reading two genomes and writing segments files, in six short steps. Each step links to the page that goes into it."
 >
-  <h2>0.0 — Where hspZ sits</h2>
   <p>
-    hspZ replaces the GPU Seed + Filter stage. It does not perform gapped
-    extension, chaining, or netting.
+    This page is the short version of how hspZ works. Read it first if you want to follow the pages
+    A to I, or read only this one if you just want to know what happens to your genomes.
   </p>
-  <div class="pipeline" role="img" aria-label="Genomes go through hspZ Seed and Filter, LASTZ gapped extension, chaining, then netting">
-    <span>Genomes</span><b>→</b><span class="active">hspZ<br /><small>Seed + Filter</small></span><b>→</b><span>LASTZ<br /><small>gapped</small></span><b>→</b><span>Chain</span><b>→</b><span>Net</span>
-  </div>
 
-  <AlgorithmJourney markdown={tour} />
+  <Figure
+    name="how-it-works"
+    alt="Three views, each closer than the one before. First, the reference and the query are cut into blocks, and every reference block meets every query block. Second, inside one such pair, every dot is a seed hit, and the score gate drops most of them. Third, a hit that is left is extended along its diagonal into an HSP, which is written to a segments file for LASTZ."
+    width={1800}
+    height={790}
+  >
+    Picture the reference along the top and the query down the side. A match without gaps between
+    the two is a short line on a diagonal.
+  </Figure>
+
+  <h2 id="planning">1. Cut both genomes into blocks</h2>
+  <p>
+    A genome doesn't fit on a GPU in one piece, so hspZ packs whole chromosomes into
+    <a href={word("block")}>blocks</a> of about 500 million bases. Every chromosome stays
+    whole. Every reference block is then compared with every query block, and one such pair is a
+    <a href={word("work-unit")}>work unit</a>. The list of work units and their order is the
+    <a href={word("plan")}>plan</a>, and it is fixed before any GPU work starts.
+  </p>
+  <p class="more">More in <a href={page("input-plan")}>A. Input and plan</a>.</p>
+
+  <h2 id="seeding">2. Find the seed hits</h2>
+  <p>
+    A <a href={word("seed")}>seed</a> is a short window of 19 bases, of which 12 are compared. Where
+    the reference and the query have the same bases at those 12 positions, there is a
+    <a href={word("seed-hit")}>seed hit</a>: a place where a longer match might be. One of the 12
+    may differ by a <a href={word("transition")}>transition</a>, which is A for G or C for T.
+    A window that contains a soft-masked base gives no seed.
+  </p>
+
+  <Figure
+    name="seed-pattern"
+    alt="The seed pattern 12of19 laid over a reference and a query sequence. Twelve of the nineteen positions are compared and seven are skipped. In a second example one of the twelve compared positions holds C in the reference and T in the query, which is a transition and still gives a seed hit."
+    width={1800}
+    height={570}
+  >
+    The default seed pattern, <code>12of19</code>. The sequences are made up for the drawing.
+  </Figure>
+
+  <p>
+    hspZ lists every seed of the reference block in a <a href={word("seed-table")}>seed table</a>.
+    Since 0.2.0 it lists the seeds of the query in the same way and brings the two lists together,
+    which we call the <a href={word("join")}>join</a>. Before 0.2.0 it looked up the query's seeds
+    in the reference's table one by one, and it still does where the join can't be used. Both ways
+    find the same seed hits.
+  </p>
+  <p class="more">
+    More in <a href={page("spaced-index")}>B. The seed table</a>,
+    <a href={page("join")}>I. The join</a> and <a href={page("hit-discovery")}>C. Finding seed hits</a>.
+  </p>
+
+  <h2 id="filtering">3. Drop the hits that can't reach the threshold</h2>
+  <p>
+    Between two distant genomes nearly every seed hit is chance. The
+    <a href={word("score-gate")}>score gate</a> scores the bases to the left and to the right of each
+    hit and keeps the hit only if the best score reaches the threshold, which is 3,000 unless you
+    set <code>--hspthresh</code>. Only the score is computed at this point, so the test is cheap.
+    The join and a quick first test called the sieve go one step further: they reject most hits
+    from a compact copy of the bases, without scoring them exactly. Both reject a hit only when
+    the exact score could not have reached the threshold.
+  </p>
+  <p class="more">More in <a href={page("score-gate")}>D. The score gate</a>.</p>
+
+  <h2 id="xdrop-entropy">4. Extend what is left</h2>
+  <p>
+    Each hit that passed is <a href={word("extend")}>extended</a> to both sides, base by base and
+    without gaps. The extension on a side stops when the score has fallen more than
+    <a href={word("x-drop")}>X-drop</a> below the best score so far (910 unless you set
+    <code>--xdrop</code>), and the HSP ends where that best score was reached. An
+    <a href={word("hsp")}>HSP</a> made of few different bases, such as a long run of A, then gets a
+    lower score, and is dropped if that falls below the threshold.
+  </p>
+  <h3 id="grow-a-hit">Try it: grow one hit</h3>
+  <p>
+    Below is one seed hit between two made-up sequences. Move the sliders to see how X-drop decides
+    where each side stops, and how the threshold decides whether the result is kept.
+  </p>
+  <GrowHit client:visible />
+  <p>
+    Try an X-drop of 300, where the right side stops at the first three mismatches. Then try 1,000,
+    where the soft-masked base on the left no longer ends the extension, because a pair with a
+    soft-masked base scores −1,000, and the extension only stops when the score has fallen by
+    <em>more</em> than X-drop.
+  </p>
+  <p class="more">
+    The sequences are made up for this figure. The scores are hspZ's default matrix, and the rules
+    for stopping and for entropy are those of the program. More in
+    <a href={page("materialize")}>E. Extension</a> and <a href={page("entropy")}>F. Entropy</a>.
+  </p>
+
+  <h2 id="overview">5. Remove duplicates, sort and write</h2>
+  <p>
+    Seed hits that lie close together on one diagonal grow into the same HSP. hspZ removes such
+    duplicates, sorts the HSPs in the order LASTZ expects, turns positions inside a block back into
+    positions on a chromosome, and writes the <a href={word("segments-file")}>segments files</a>.
+  </p>
+  <p class="more">
+    More in <a href={page("output-path")}>G. Output</a> and in
+    <a href={withBase("docs/outputs/")}>Output files</a>.
+  </p>
+
+  <h2 id="deterministic-output">6. With several GPUs, keep the order</h2>
+  <p>
+    Each GPU gets a share of the work units. The GPUs finish them in whatever order they can, and
+    a unit that finishes early waits until all units before it are written. That is why a run on
+    four GPUs writes the same files as a run of the same plan on one.
+  </p>
+  <p class="more">
+    More in <a href={page("execution")}>H. Several GPUs at once</a> and in
+    <a href={withBase("docs/gpus/")}>Run on several GPUs</a>.
+  </p>
+
+  <h2>How to read the pages A to I</h2>
+  <p>
+    Each page takes one part of the program and goes through it in small steps. A step starts with
+    one sentence in plain words. Below it you find what goes in, what happens, what comes out, and
+    one thing that is always true of the step. The diagram shows the same step as messages between
+    the parts involved. At the end of each page are links to the functions in the source.
+  </p>
+  <p>
+    Page C describes finding seed hits by lookup, which was the only way before 0.2.0. A
+    run still uses it with <code>--no-join</code> and for the chunks the join leaves to it. If you
+    want the way a default run takes today, read A, B and I, then step D.3 for the exact scoring,
+    which the join uses too, and then E to H.
+  </p>
 </DocsLayout>
 
 <style>
-  .pipeline { display: flex; align-items: center; gap: 0.7rem; overflow-x: auto; border: 1px solid var(--border); padding: 1rem; }
-  .pipeline span { flex: 1 0 7rem; border: 1px solid var(--border); padding: 0.8rem; text-align: center; }
-  .pipeline .active { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
-  .pipeline small { color: var(--muted-foreground); }
-  .pipeline b { color: var(--muted-foreground); }
-  @media (max-width: 560px) {
-    .pipeline { flex-direction: column; align-items: stretch; }
-    .pipeline b { align-self: center; transform: rotate(90deg); }
-  }
+  .more { color: var(--muted-foreground); }
 </style>

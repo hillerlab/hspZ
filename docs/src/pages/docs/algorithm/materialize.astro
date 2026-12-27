@@ -4,13 +4,21 @@ import AlgorithmJourney from "../../../components/AlgorithmJourney.astro"
 import journey from "../../../journeys/materialize.md?raw"
 ---
 
-<DocsLayout title="E. X-drop materialization" description="One warp recovers exact right and left maxima, endpoints, score, and the closed HSP interval." wide>
-  <p>The materializer repeats the exact score work for a tiny survivor set so the fast gate never becomes the source of record endpoints.</p>
-  <pre aria-label="One warp tile and first-drop rule"><code>{`warp lane       0   1   2   …  30  31
-sequence base   p   p+1 p+2 … p+30 p+31
-prefix score    ───────── inclusive scan ─────────
-running max     ───────── prefix maximum ─────────
-X-drop ballot   first set lane ends this direction
-endpoint        earliest lane attaining the winning maximum`}</code></pre>
+<DocsLayout title="E. Extension" description="A seed hit that passed the score gate is extended to both sides until the score drops, which gives the start, the end and the score of an HSP." wide>
+  <p>
+    The score gate has already scored every hit that arrives here, but it kept only the score. The
+    extension does the scoring again for these few hits and this time also records where the best
+    score was reached, because that is where the HSP starts and ends.
+  </p>
+  <p>
+    A warp, which is a group of 32 GPU threads, extends one hit. Each of its threads, called lanes,
+    takes one base:
+  </p>
+  <pre aria-label="How a warp extends one side of a hit, 32 bases at a time"><code>{`lane            0   1   2   …  30  31
+base            p   p+1 p+2 … p+30 p+31
+score so far    running sum of the scores of the pairs
+best so far     running maximum of that sum
+X-drop vote     the first lane more than X-drop below the best ends this side
+end of the HSP  the first lane that reached the best score`}</code></pre>
   <AlgorithmJourney markdown={journey} />
 </DocsLayout>

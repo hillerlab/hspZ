@@ -19,6 +19,7 @@
 
 use crate::Fallible;
 use crate::cli::RunArgs;
+use crate::deal::{Parts, Shared, Shares};
 use crate::gpu::{DeviceProfile, Engine, EngineConfig, HitStats, Lifecycle, Lull};
 use crate::hsp::{self, SegmentPair};
 use crate::partition::{Partitioner, Plan};
@@ -35,11 +36,11 @@ use std::time::{Duration, Instant};
 
 /// Counts KegAlign prints under `--debug`, plus the pre-dedup count it does not.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Stats {
-    pub(crate) seeds: u64,
-    pub(crate) seed_hits: u64,
-    pub(crate) raw_hsps: u64,
-    pub(crate) hsps: u64,
+pub struct Stats {
+    pub seeds: u64,
+    pub seed_hits: u64,
+    pub raw_hsps: u64,
+    pub hsps: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -396,6 +397,22 @@ fn settle_thread() -> bool {
     })
 }
 
+/// `HSPZ_HOST_PARALLEL=1`: the host's steps during which the device waits are done
+/// on many threads, or beside the device's next work: reading a FASTA file, dealing a strand's
+/// HSPs to their chunks. Unset or `0`: on one
+/// thread, as before.
+pub(crate) fn host_parallel() -> bool {
+    static REQUEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REQUEST.get_or_init(|| match std::env::var("HSPZ_HOST_PARALLEL").as_deref() {
+        Err(_) | Ok("" | "0") => false,
+        Ok("1") => true,
+        Ok(other) => {
+            eprintln!("warning: HSPZ_HOST_PARALLEL={other:?} is not 0 or 1; using 0");
+            false
+        }
+    })
+}
+
 /// The HSPs of a pass: per interval, the plus and the minus strand's.
 type PassHsps = Vec<(Vec<SegmentPair>, Vec<SegmentPair>)>;
 
@@ -525,18 +542,10 @@ pub(crate) struct QueryPass<'a> {
     pub q_block_len: u32,
 }
 
-pub(crate) fn seed_and_filter_all(
-    engine: &mut Engine,
-    q: &QueryPass<'_>,
-    shape: &Shape,
-    transitions: bool,
-    args: &RunArgs,
-    threads: usize,
-) -> Fallible<Pass> {
+/// The batches of one pass over `q`, an interval's plus chunks before its minus chunks.
+fn pass_batches(q: &QueryPass<'_>, args: &RunArgs) -> Vec<Batch> {
     let plus = args.strand == "plus" || args.strand == "both";
     let minus = args.strand == "minus" || args.strand == "both";
-    let mut pass = Pass::default();
-
     let mut batches = Vec::new();
     for (i, &(start, end)) in q.intervals.iter().enumerate() {
         if plus {
@@ -558,6 +567,262 @@ pub(crate) fn seed_and_filter_all(
                 });
             }
         }
+    }
+    batches
+}
+
+/// A unit's batches through the join (`gpu::join`), a strand at a
+/// time. The batches of a strand are settled on threads of their own while the
+/// next strand is on the device; each interval then gets them in the order the
+/// batch loop would have sent them in.
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+fn join_pass(
+    engine: &mut Engine,
+    batches: &[Batch],
+    intervals: usize,
+    shape: &Shape,
+    transitions: bool,
+    threads: usize,
+    auto: bool,
+) -> Fallible<Pass> {
+    let mut pass = Pass::default();
+    let mut out: PassHsps = vec![(Vec::new(), Vec::new()); intervals];
+    std::thread::scope(|scope| -> Fallible<()> {
+        let mut settling = Vec::new();
+        for rev in [false, true] {
+            let mine: Vec<&Batch> = batches.iter().filter(|b| b.rev == rev).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let ranges: Vec<(u32, u32)> = mine.iter().map(|b| b.range).collect();
+            let mut strand = engine
+                .join_strand(rev, shape, transitions, &ranges)
+                .map_err(|e| late_join_error(e, auto))?;
+            pass.stats.seeds += strand.seeds;
+            pass.stats.seed_hits += strand.hits;
+            pass.stats.raw_hsps += strand.raw_hsps;
+            let dealt = deal_here(engine, &mut strand);
+            // Final as they come, and so not settled again.
+            let mut ended = Vec::with_capacity(strand.ended.len());
+            for &(_, i) in &strand.ended {
+                ended.push((i, engine.without_join(rev, shape, transitions, ranges[i])?));
+            }
+            settling.push((
+                mine,
+                ended,
+                scope.spawn(move || {
+                    let t = Instant::now();
+                    let mut chunks = dealt.unwrap_or_else(|| strand.deal(&[0], threads));
+                    for (_, i) in strand.ended {
+                        chunks[i] = Vec::new();
+                    }
+                    (hsp::dedup_and_order_all(chunks, threads), t.elapsed())
+                }),
+            ));
+        }
+        let t = Instant::now();
+        for (mine, ended, thread) in settling {
+            let (mut chunks, busy) = thread
+                .join()
+                .map_err(|_| "a thread that settles the join's HSPs panicked")?;
+            for (i, hsps) in ended {
+                chunks[i] = hsps;
+            }
+            engine
+                .phases
+                .add_overlapped("host sort + dedup (thread)", busy);
+            for (b, chunk) in mine.iter().zip(chunks) {
+                let dst = &mut out[b.interval];
+                if b.rev { &mut dst.1 } else { &mut dst.0 }.extend_from_slice(&chunk);
+            }
+        }
+        engine.phases.add("join settle (exposed)", t.elapsed());
+        Ok(())
+    })?;
+    for (fw, rc) in out {
+        pass.stats.hsps += (fw.len() + rc.len()) as u64;
+        pass.intervals.push((fw, rc));
+    }
+    Ok(pass)
+}
+
+/// The strand's HSPs chunk by chunk, while the device waits. `None` with [`host_parallel`]: the
+/// thread that settles the strand deals them, beside the next one on the device.
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+fn deal_here(
+    engine: &mut Engine,
+    strand: &mut crate::gpu::join::StrandHsps,
+) -> Option<Vec<Vec<SegmentPair>>> {
+    if host_parallel() {
+        return None;
+    }
+    let t = Instant::now();
+    let chunks = strand.deal(&[0], 1);
+    engine.phases.add("join HSPs to chunks", t.elapsed());
+    Some(chunks)
+}
+
+/// The records of every block of a group, with their starts in the block.
+/// `offsets` is where the blocks begin, `chunks` the group's records chunk by chunk. A
+/// record is all in one block, since a separator lies between two.
+#[cfg(any(
+    test,
+    all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    )
+))]
+fn deal_to_blocks(chunks: Vec<Vec<SegmentPair>>, offsets: &[u32]) -> Vec<Vec<Vec<SegmentPair>>> {
+    let mut out = vec![vec![Vec::new(); chunks.len()]; offsets.len()];
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        for mut record in chunk {
+            // The first block begins at 0.
+            let block = offsets.partition_point(|&at| at <= record.ref_start) - 1;
+            record.ref_start -= offsets[block];
+            out[block][i].push(record);
+        }
+    }
+    out
+}
+
+/// [`join_pass`] for the blocks of a group, which begin at `offsets` of the
+/// engine's reference ([`Engine::join_blocks`]). The threads that settle a strand's batches
+/// deal them to the blocks first, and then do with every block's what `join_pass` does.
+/// There is no `Pass` for a block with a chunk that ends at `--max-hits`. The counts of
+/// seeds, hits and raw HSPs are those of all the group's units, and in no `Pass`.
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+#[allow(clippy::too_many_arguments)]
+fn join_pass_group(
+    engine: &mut Engine,
+    batches: &[Batch],
+    intervals: usize,
+    shape: &Shape,
+    transitions: bool,
+    threads: usize,
+    offsets: &[u32],
+    auto: bool,
+) -> Fallible<(Vec<Option<Pass>>, Stats)> {
+    let mut out: Vec<PassHsps> = vec![vec![(Vec::new(), Vec::new()); intervals]; offsets.len()];
+    let mut ended = vec![false; offsets.len()];
+    let mut stats = Stats::default();
+    std::thread::scope(|scope| -> Fallible<()> {
+        let mut settling = Vec::new();
+        for rev in [false, true] {
+            let mine: Vec<&Batch> = batches.iter().filter(|b| b.rev == rev).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let ranges: Vec<(u32, u32)> = mine.iter().map(|b| b.range).collect();
+            let mut strand = engine
+                .join_strand(rev, shape, transitions, &ranges)
+                .map_err(|e| late_join_error(e, auto))?;
+            stats.seeds += strand.seeds * offsets.len() as u64;
+            stats.seed_hits += strand.hits;
+            stats.raw_hsps += strand.raw_hsps;
+            for &(block, _) in &strand.ended {
+                ended[block] = true;
+            }
+            let dealt = deal_here(engine, &mut strand);
+            let chunks = mine.len();
+            settling.push((
+                mine,
+                scope.spawn(move || {
+                    let t = Instant::now();
+                    let blocks: Vec<_> = match dealt {
+                        Some(dealt) => deal_to_blocks(dealt, offsets)
+                            .into_iter()
+                            .map(|chunks| hsp::dedup_and_order_all(chunks, threads))
+                            .collect(),
+                        None => {
+                            let dealt = strand.deal(offsets, threads);
+                            let mut all = hsp::dedup_and_order_all(dealt, threads).into_iter();
+                            let block = |_| all.by_ref().take(chunks).collect();
+                            offsets.iter().map(block).collect()
+                        }
+                    };
+                    (blocks, t.elapsed())
+                }),
+            ));
+        }
+        let t = Instant::now();
+        for (mine, thread) in settling {
+            let (blocks, busy) = thread
+                .join()
+                .map_err(|_| "a thread that settles the join's HSPs panicked")?;
+            engine
+                .phases
+                .add_overlapped("host sort + dedup (thread)", busy);
+            for (out, chunks) in out.iter_mut().zip(&blocks) {
+                for (batch, chunk) in mine.iter().zip(chunks) {
+                    let dst = &mut out[batch.interval];
+                    if batch.rev { &mut dst.1 } else { &mut dst.0 }.extend_from_slice(chunk);
+                }
+            }
+        }
+        engine.phases.add("join settle (exposed)", t.elapsed());
+        Ok(())
+    })?;
+    let passes = out
+        .into_iter()
+        .zip(ended)
+        .map(|(intervals, ended)| {
+            (!ended).then(|| Pass {
+                stats: Stats {
+                    hsps: intervals
+                        .iter()
+                        .map(|(f, r)| (f.len() + r.len()) as u64)
+                        .sum(),
+                    ..Stats::default()
+                },
+                intervals,
+                ..Pass::default()
+            })
+        })
+        .collect();
+    Ok((passes, stats))
+}
+
+pub(crate) fn seed_and_filter_all(
+    engine: &mut Engine,
+    q: &QueryPass<'_>,
+    shape: &Shape,
+    transitions: bool,
+    args: &RunArgs,
+    threads: usize,
+) -> Fallible<Pass> {
+    let mut pass = Pass::default();
+
+    let batches = pass_batches(q, args);
+
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    if args.join {
+        return join_pass(
+            engine,
+            &batches,
+            q.intervals.len(),
+            shape,
+            transitions,
+            threads,
+            args.join_auto,
+        )
+        .map_err(|e| late_join_error(e, args.join_auto));
     }
 
     let mut out: PassHsps = vec![(Vec::new(), Vec::new()); q.intervals.len()];
@@ -1075,8 +1340,7 @@ impl VerifyGate {
 
     /// Spawns the one background verifier: `read_records(reference)` (timed
     /// for the `input.reference (background)` phase) plus the FASTA half of
-    /// the index check. The returned `Duration` on success is the FASTA parse
-    /// time only, matching what the foreground `input.reference` phase timed.
+    /// the index check.
     pub(crate) fn spawn(
         reference: PathBuf,
         dir: PathBuf,
@@ -1130,9 +1394,10 @@ impl VerifyGate {
             .handle
             .take()
             .expect("verify gate has neither handle nor result");
-        let r: Result<Duration, String> = h
+        let joined = h
             .join()
             .unwrap_or_else(|_| Err("reference verifier panicked".to_string()));
+        let r: Result<Duration, String> = joined;
         st.result = Some(r.clone());
         r
     }
@@ -2144,7 +2409,6 @@ pub(crate) fn pack_ahead_policy(env: Option<&str>) -> Result<bool, String> {
         )),
     }
 }
-
 /// Workers for `gpus` requested over `bins` reference bins and `units` work
 /// units: `min(gpus, bins)` under [`WorkerCap::Bins`], `min(gpus, units)` under
 /// [`WorkerCap::Units`]; always at least 1.
@@ -2225,6 +2489,7 @@ fn fold_request(
     let mode = seed::fold_request();
     if mode == seed::Fold::Off
         || !transitions
+        || args.join
         || args.dump_raw.is_some()
         || args.hit_stats
         || cfg!(feature = "counters")
@@ -2239,6 +2504,16 @@ fn fold_request(
         bytes_per_hit,
         check: mode == seed::Fold::Check,
     })
+}
+
+/// The engine settings a run asks for, applied to each engine it makes.
+fn apply_engine_settings(engine: &mut Engine, args: &RunArgs, device_seeds: bool) {
+    engine.dump_raw = args.dump_raw.is_some();
+    engine.device_seeds = device_seeds;
+    engine.collect_hit_stats = args.hit_stats;
+    engine.ask_diagonal_runs(args.diagonal_runs);
+    engine.persistent_seed_buffers = !args.no_persistent_seed_buffers;
+    engine.async_stages = !args.no_async_stages;
 }
 
 pub(crate) fn build_ref_bin(
@@ -2300,6 +2575,1135 @@ pub(crate) fn build_slot_lists(
     out
 }
 
+/// With query dealing, `workers`
+/// replaces the count the run would use without dealing
+/// (`workers_without_deal`: under `WorkerCap::Bins`, `min(gpus, reference
+/// records)`). If the per-device planning budget differs for the base the
+/// plan uses (the card's free memory),
+/// dealing would plan other blocks here, so refuse by name. No refusal when
+/// the budgets are equal: workers clamped to devices, `WorkerCap::Units`, and
+/// any count in the same `ceil(W/D)`
+/// band. Named limitation: a differing budget does not always mean a
+/// differing plan (the fixed blocks may not shrink, and small inputs fit
+/// both budgets unchanged); this refusal is deliberately wider than needed.
+/// The one case where a differing budget certainly changes nothing is a
+/// plan loaded from a manifest (`from_manifest`): that plan is fixed, so
+/// dealing cannot replan it and there is no refusal.
+#[allow(clippy::too_many_arguments)]
+fn join_deal_budget_refusal(
+    deal_query: bool,
+    workers: usize,
+    workers_without_deal: usize,
+    devices: usize,
+    ref_records: usize,
+    free: u64,
+    from_manifest: bool,
+) -> Option<String> {
+    if !deal_query || from_manifest {
+        return None;
+    }
+    let base = free;
+    if plan::worker_device_budget(base, workers, devices)
+        == plan::worker_device_budget(base, workers_without_deal, devices)
+    {
+        return None;
+    }
+    let most = workers_without_deal.max(1).div_ceil(devices.max(1)) * devices.max(1);
+    Some(format!(
+        "--join-deal query with more workers than GPUs would plan other blocks here \
+         ({workers} workers, {devices} GPUs, {ref_records} reference records): \
+         give at most {most} workers"
+    ))
+}
+
+/// The largest packed
+/// length a `--join` run may take, for the proof test — the
+/// smaller of two 32-bit bounds.
+///
+/// (a) Plane positions. `context::pack` (`gpu/context.rs`) pads `PAD = 4`
+/// groups (128 bases) before the sequence; per seed position `pos`, `words`
+/// starts at `pos + 128 - FAR - left` and `proof::outer` starts its right
+/// window at `pos + 128 + size + right + FAR` (`gpu/proof.rs`), left at
+/// `pos + 128 - left - FAR - 32`. A seed position is at most `len - size`, and
+/// `right <= 16` (`sides`: `beside = 32 - free.count_ones() <= 32`,
+/// `right = beside - beside / 2 <= 16`), so the largest position formed is at
+/// most `(len - size) + 128 + size + 16 + 16 = len + 160`. Requiring it to stay
+/// at or below `u32::MAX` gives `len <= u32::MAX - 160` = 4,294,967,135; at that
+/// bound the windows' group loads (`start >> 5`, plus 1, or plus 3 in `words`)
+/// still lie inside `pack`'s `len / 32 + 1 + 2 * PAD` groups.
+///
+/// (b) Grid-stride entry counts. `proof_fill` (`gpu/kernels.rs`) and every
+/// other kernel of the join that advances a `u32` index by a stride
+/// (`i += blockDim_x * gridDim_x`): `seed_kmers`,
+/// `join_count`, `join_scatter`, `join_word_hits`,
+/// `join_gather`, `join_cut_runs`, `join_seed_positions` and
+/// `compress_output`. All are launched with `elementwise()`
+/// (`gpu/mod.rs`: `MAX_BLOCKS x MAX_THREADS` = 1024 x 1024 = 1,048,576
+/// threads). A lane starts below the stride and adds it while `i < n`; the
+/// last visited index is at most `n - 1`, so the addition cannot wrap iff
+/// `(n - 1) + stride <= u32::MAX`, i.e. that launch's entry count `n` is at
+/// most `u32::MAX - stride + 1` = 4,293,918,720. Whether bounding a packed
+/// length bounds a launch's `n` is per kernel:
+///
+/// - `proof_fill` has `n` at most the packed length:
+///   at most one entry per seed position of the packed block it fills from
+///   (the reference `pos_table`, one window's slice of it, or the query
+///   table's counted positions).
+/// - `seed_kmers`, `join_count` and `join_scatter` get
+///   pieces of at most 2^26 query positions (`gpu::join`'s `PIECE`).
+/// - `join_word_hits` runs over at most 4^15 words: the word table has
+///   `4^kmer_size` entries and a join that passed the seed gate has at most
+///   15 care positions (`context::free_positions`).
+/// - `join_gather` copies at most the remaining gathered room per launch,
+///   and `join_cut_runs`, `join_seed_positions` and `compress_output` run
+///   over gathered anchors (that room is clamped to 2^26 by default).
+///
+/// (b) is the smaller bound, so it is the constant, but it is applied to the
+/// packed length itself although (b) bounds a launch's entry count. That is
+/// wider than (b) needs: entries are only windows of uppercase ACGT,
+/// `--step` divides them, and with windows a launch fills one window, so the
+/// lengths 4,293,918,721 ..= 4,294,967,135 (1,048,415 of them, up to (a)'s
+/// bound) are refused although such a run can be safe. That conservatism is
+/// deliberate: exactness would need per-seed entry counts.
+///
+/// The bound applies whenever `join` is set: the length refusals in
+/// `run_core`, `run_batch`, `run_bins` and `run_join_group` refuse a block
+/// past it before the join's planes are made.
+const JOIN_PLANE_MAX: u64 = u32::MAX as u64 - 1_048_576 + 1;
+
+fn join_packed_too_long(len: u64) -> bool {
+    len > JOIN_PLANE_MAX
+}
+
+fn refuse_long_join_plane(kind: &str, len: usize) -> Fallible<()> {
+    if join_packed_too_long(len as u64) {
+        return Err(format!(
+            "--join cannot take {kind} of {len} bases: its 32-bit packed positions overflow past {JOIN_PLANE_MAX} bases"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Refuse a plan whose reference or query
+/// block is past [`JOIN_PLANE_MAX`]. Callers apply it whenever `join` is
+/// set, under the build-feature gate.
+fn refuse_long_join_plan(plan: &plan::Plan) -> Fallible<()> {
+    for bin in &plan.reference_bins {
+        refuse_long_join_plane(
+            "a reference block",
+            plan::packed_bin_len("reference", bin)? as usize,
+        )?;
+    }
+    for bin in &plan.query_bins {
+        refuse_long_join_plane(
+            "a query block",
+            plan::packed_bin_len("query", bin)? as usize,
+        )?;
+    }
+    Ok(())
+}
+
+/// The largest query block length, in bases with separators, over the jobs'
+/// query bins: the figure the proof-tables rule counts the join's query
+/// planes from for a program-chosen join.
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+fn largest_query_block_bases(jobs: &[BatchJob<'_>]) -> Fallible<u64> {
+    let mut largest = 0;
+    for job in jobs {
+        for bin in &job.plan.query_bins {
+            largest = largest.max(plan::packed_bin_len("query", bin)?);
+        }
+    }
+    Ok(largest)
+}
+
+/// Refuse a merged reference group past
+/// [`JOIN_PLANE_MAX`], formed exactly as [`run_bins`] forms its groups
+/// ([`plan::merge_visits`] with the same length closure and `join_merge`).
+/// `eligible` is the caller's [`join_merge_eligible`] for the jobs it will
+/// run, and `single_too` is its extra condition for taking a one-block
+/// group (`deal` shared). With `join` off, or not eligible, nothing is
+/// evaluated.
+fn refuse_long_join_groups(
+    args: &RunArgs,
+    reference_bins: &[plan::Bin],
+    part: &[Vec<plan::Visit>],
+    eligible: bool,
+    single_too: bool,
+) -> Fallible<()> {
+    if !args.join || !eligible {
+        return Ok(());
+    }
+    let with_separators = |bin: usize| {
+        let bin = &reference_bins[bin];
+        bin.total_bp + bin.record_ids.len() as u64
+    };
+    for visits in part {
+        let groups = plan::merge_visits(visits, with_separators, args.join_merge);
+        for group in groups {
+            if group.len() >= 2 || single_too {
+                let packed = group
+                    .clone()
+                    .fold(0u64, |acc, i| {
+                        acc.saturating_add(with_separators(visits[i].bin))
+                    })
+                    .saturating_sub(1);
+                refuse_long_join_plane("a merged reference group", packed as usize)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the plain path refuses a table of diagonal runs asked for with
+/// a threshold below zero. The engine uses that table only where it can
+/// (not with `--dump-raw` and not with `--hit-stats`,
+/// `gpu::mod`'s table gate), so the refusal applies only there: `will_run`
+/// is the table asked for, `dump_raw` and `hit_stats` name the two options
+/// under which every survivor is extended without the table.
+fn plain_diagonal_runs_refused(
+    will_run: bool,
+    threshold: i32,
+    dump_raw: bool,
+    hit_stats: bool,
+) -> bool {
+    will_run && threshold < 0 && !dump_raw && !hit_stats
+}
+
+/// The diagonal-runs refusal for arguments on the path without the join, or
+/// nothing where that path takes no refusal.
+fn plain_diagonal_runs_refusal(args: &RunArgs) -> Option<String> {
+    plain_diagonal_runs_refused(
+        crate::gpu::diagonal_runs_will_run(args.diagonal_runs),
+        args.hspthresh,
+        args.dump_raw.is_some(),
+        args.hit_stats,
+    )
+    .then(|| {
+        format!(
+            "the table of diagonal runs was asked for with a threshold of {}: its output is guaranteed to be the plain one only with a threshold of 0 or more, and this is checked before the engine decides, chunk by chunk, whether to use the table. Setting to try: HSPZ_DIAGONAL_RUNS=0",
+            args.hspthresh
+        )
+    })
+}
+
+/// The one line for a run whose program-chosen join is off, with its reason.
+fn print_auto_join_off(reason: &str) {
+    eprintln!(
+        "hspz lossless join: not used in this run ({reason}): the path without it writes the same segment files"
+    );
+}
+
+/// Effective arguments for a run whose program-chosen join switches off: the
+/// join and its program-chosen mark off, the reason carried in
+/// `join_auto_off`.
+fn auto_off_args(args: &RunArgs, reason: String) -> RunArgs {
+    let mut effective = args.clone();
+    effective.join = false;
+    effective.join_auto = false;
+    effective.join_auto_off = Some(reason);
+    effective.join_deal_query = false;
+    effective
+}
+
+/// A length refusal on a program-chosen join: the effective arguments with
+/// the join off and the refusal as the printed reason. A strict request's
+/// refusal passes through as the error.
+fn auto_off_on_refusal(args: &RunArgs, refusal: Fallible<()>) -> Fallible<Option<RunArgs>> {
+    match refusal {
+        Ok(()) => Ok(None),
+        Err(e) if args.join_auto => {
+            let reason = e.to_string();
+            print_auto_join_off(&reason);
+            Ok(Some(auto_off_args(args, reason)))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether [`run_bins`] joins the blocks of several visits as one. Nothing may
+/// ask for what only the seed lookup gives, and an index holds no table of several blocks.
+/// A block must end for a hit as it does by itself. The separator between two blocks
+/// scores `-10 * xdrop` and ends an extension that reaches it without having wrapped
+/// upward; an extension that has wrapped upward can be carried past it (a downward
+/// wrap on the separator), which is what the merged-block decision in
+/// `unmerged_join_args` excludes. The output does not depend on the bases behind
+/// the separator; the proof may keep a hit there that then fails, which costs time
+/// and not output.
+fn join_merge_eligible(args: &RunArgs, jobs: &[BatchJob<'_>], index: bool) -> bool {
+    join_merge_shape(args) && jobs.len() == 1 && !index
+}
+
+/// What of [`join_merge_eligible`] the arguments decide alone (read before
+/// the jobs are made).
+fn join_merge_shape(args: &RunArgs) -> bool {
+    cfg!(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    )) && args.join
+        && args.join_merge > 0
+        && args.xdrop > 0
+        && args.dump_raw.is_none()
+        && !args.hit_stats
+        && !crate::census::SurvivorAudit::enabled()
+}
+
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+/// The setting to try after a refusal of the lossless join: a run without
+/// `--join` and its `--join-...` options.
+fn join_advice_suffix() -> &'static str {
+    ". Setting to try: a run without --join and its --join-... options (the same output, slower)"
+}
+
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+fn join_range_error(e: String) -> String {
+    format!("{e}{}", join_advice_suffix())
+}
+
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+/// An error surfacing from `context_query` on a program-chosen join gains
+/// the `--no-join` setting, once, whatever its text. An explicit request
+/// keeps its text, with the run-without-`--join` setting after a range
+/// refusal.
+fn with_join_advice(e: Box<dyn std::error::Error>, auto: bool) -> Box<dyn std::error::Error> {
+    let text = e.to_string();
+    if auto {
+        if text.ends_with(auto_join_suffix()) {
+            e
+        } else {
+            format!("{text}{}", auto_join_suffix()).into()
+        }
+    } else if text.starts_with("the lossless join is exact only while")
+        && !text.ends_with(join_advice_suffix())
+    {
+        format!("{text}{}", join_advice_suffix()).into()
+    } else {
+        e
+    }
+}
+
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+/// The setting to try on a late refusal of a program-chosen join: the path
+/// without it writes the same output, slower.
+fn auto_join_suffix() -> &'static str {
+    ". Setting to try: --no-join (the same output, slower)"
+}
+
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+/// A late join error on a program-chosen join gains its setting to try; an
+/// explicit request's error passes through unchanged.
+fn with_auto_join_suffix(e: Box<dyn std::error::Error>, auto: bool) -> Box<dyn std::error::Error> {
+    if auto {
+        format!("{}{}", e, auto_join_suffix()).into()
+    } else {
+        e
+    }
+}
+
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+/// A late join error on a program-chosen join gains its setting to try,
+/// once; an explicit request's error passes through unchanged.
+fn late_join_error(e: Box<dyn std::error::Error>, auto: bool) -> Box<dyn std::error::Error> {
+    if auto { with_join_advice(e, true) } else { e }
+}
+
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+/// The refusal's text up to and without its advice: the text before the
+/// first `; ` separator.
+fn join_refusal_without_advice(text: &str) -> &str {
+    match text.split_once("; ") {
+        Some((head, _)) => head,
+        None => text,
+    }
+}
+
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+/// The class-scores refusal, if any presence combination of symbols other
+/// than `ACGTN` has no bound: both sides present, one side present, or
+/// neither side present, each at the strictest presence for its combination.
+fn auto_join_classes_refusal(sub_mat: &[i32]) -> Option<String> {
+    for (ref_x, qry_x) in [(1, 1), (1, 0), (0, 1), (0, 0)] {
+        if let Err(text) = crate::gpu::proof::classes(sub_mat, ref_x, qry_x) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+/// The early join refusals for one run: the range refusal as an error for a
+/// strict request, or the effective arguments with the program-chosen join
+/// off for refusal text at the range or class-scores checks. An explicit
+/// request returns its range refusal before the join environment check. A
+/// program-chosen join with a refusal switches off without that check (the
+/// join is not used); with no refusal, a bad environment value is an error.
+fn early_auto_join_off(args: &RunArgs, sub_mat: &[i32]) -> Fallible<Option<RunArgs>> {
+    if !args.join {
+        return Ok(None);
+    }
+    let checked = crate::gpu::keep_threshold(args.hspthresh);
+    let range_refusal = crate::gpu::proof::in_range_thresholds(
+        sub_mat,
+        true,
+        true,
+        args.xdrop,
+        checked,
+        args.hspthresh,
+    )
+    .err();
+    let refusal = match range_refusal {
+        Some(text) => Some(text),
+        None if args.join_auto => auto_join_classes_refusal(sub_mat),
+        None => None,
+    };
+    match refusal {
+        Some(reason) if args.join_auto => {
+            print_auto_join_off(&reason);
+            Ok(Some(auto_off_args(args, reason)))
+        }
+        Some(reason) => Err(join_range_error(reason).into()),
+        None => {
+            crate::gpu::join::check_join_env()?;
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(not(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+)))]
+fn early_auto_join_off(_args: &RunArgs, _sub_mat: &[i32]) -> Fallible<Option<RunArgs>> {
+    Ok(None)
+}
+
+/// Test builds only: force the merge the decision below would
+/// refuse, so a fixture that the default path now runs unmerged is shown to
+/// bite. No such flag exists in a release build.
+#[cfg(test)]
+#[allow(dead_code)]
+static FORCE_JOIN_MERGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The line a run prints when it runs with unmerged blocks instead of the
+/// merged blocks it asked for. With query dealing asked for (`deal_query`)
+/// it also says the query is not dealt and the usual scheduling is used.
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+fn merge_fallback_line(
+    largest: i32,
+    reference_stretch: u64,
+    query_stretch: u64,
+    deal_query: bool,
+) -> String {
+    format!(
+        "hspz lossless join: blocks not merged: an extension could pass 2^31 (largest score {largest}, longest stretch without a symbol that ends an extension: {reference_stretch} in the reference, {query_stretch} in the query); the same output, slower, without the join's windows{}",
+        if deal_query {
+            " and without dealing the query (the usual scheduling is used)"
+        } else {
+            ""
+        }
+    )
+}
+
+/// The merged-block decision: `Some` is the
+/// effective copy of `args` to go on with — the merge, the windows and the
+/// query dealing off, the join itself on — when an extension could pass
+/// 2^31, and `None` to go on with `args` as it is. A run whose whole inputs
+/// are too short to reach the bound pays no scan. With `--index` the
+/// reference bases are not in memory to scan, and merging is never eligible
+/// there ([`join_merge_eligible`] asks `!index`), so nothing is decided.
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+fn unmerged_join_args<'a, RI, QI>(
+    args: &RunArgs,
+    sub_mat: &[i32],
+    reference: impl Fn() -> RI,
+    query: impl Fn() -> QI,
+    phases: &mut Phases,
+) -> Option<RunArgs>
+where
+    RI: Iterator<Item = &'a [u8]>,
+    QI: Iterator<Item = &'a [u8]>,
+{
+    if !join_merge_shape(args) || args.index.is_some() {
+        return None;
+    }
+    // The phase `join.merge_scan` covers
+    // everything the decision does after the eligibility test above — the
+    // two totals (summed from the iterators, without collecting), the
+    // collection of the two record-slice vectors when the length shortcut
+    // does not already decide, the ends tables, both scans, the final
+    // decision, the counter, the printed line, the effective copy, and the
+    // release of the two vectors. It is added exactly once, after the
+    // inner block (and so the vectors) has dropped, on every path below.
+    let t = Instant::now();
+    let result = {
+        let largest = sub_mat.iter().copied().max().unwrap_or(0);
+        let reference_total: u64 = reference().map(|s| s.len() as u64).sum();
+        let query_total: u64 = query().map(|s| s.len() as u64).sum();
+        if crate::gpu::proof::merge_cannot_wrap(largest, reference_total, query_total) {
+            None
+        } else {
+            let reference_refs: Vec<&[u8]> = reference().collect();
+            let query_refs: Vec<&[u8]> = query().collect();
+            let (reference_ends, query_ends) = crate::gpu::proof::ends_walk(sub_mat, args.xdrop);
+            let threads = resolve_threads(args.threads);
+            let reference_ends_by_byte = crate::gpu::proof::ends_by_byte(&reference_ends);
+            // The query is walked complemented on the minus strand, so its table
+            // is the query one; the reference keeps `ends_by_byte`.
+            let query_ends_by_byte = crate::gpu::proof::query_ends_by_byte(&query_ends);
+            let reference_stretch = crate::gpu::proof::longest_stretch_of(
+                &reference_refs,
+                &reference_ends_by_byte,
+                threads,
+                crate::gpu::proof::STRETCH_PIECE,
+            );
+            let query_stretch = crate::gpu::proof::longest_stretch_of(
+                &query_refs,
+                &query_ends_by_byte,
+                threads,
+                crate::gpu::proof::STRETCH_PIECE,
+            );
+            #[cfg(test)]
+            let forced = FORCE_JOIN_MERGE.load(std::sync::atomic::Ordering::Relaxed);
+            #[cfg(not(test))]
+            let forced = false;
+            if forced
+                || crate::gpu::proof::merge_cannot_wrap(largest, reference_stretch, query_stretch)
+            {
+                None
+            } else {
+                crate::gpu::join::NOT_MERGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                eprintln!(
+                    "{}",
+                    merge_fallback_line(
+                        largest,
+                        reference_stretch,
+                        query_stretch,
+                        args.join_deal_query,
+                    )
+                );
+                Some(RunArgs {
+                    join_merge: 0,
+                    join_windows: 0,
+                    join_deal_query: false,
+                    blocks_not_merged: true,
+                    ..args.clone()
+                })
+            }
+        }
+    };
+    phases.add("join.merge_scan", t.elapsed());
+    result
+}
+
+/// Adds what the units took that a group left for afterwards. Their visits, seeds, hits and
+/// raw HSPs are counted already, with those of the group's other units.
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+fn merge_fallback_report(rep: &mut WorkerReport, other: WorkerReport) {
+    rep.ledger.extend(other.ledger);
+    rep.stats.hsps += other.stats.hsps;
+    rep.phases.merge(&other.phases);
+    rep.lifecycle.query_swaps += other.lifecycle.query_swaps;
+    rep.lifecycle.work_units_executed += other.lifecycle.work_units_executed;
+    for (dst, src) in rep.job_stats.iter_mut().zip(&other.job_stats) {
+        dst.hsps += src.hsps;
+    }
+    for (dst, src) in rep.job_hit_stats.iter_mut().zip(&other.job_hit_stats) {
+        dst.merge(src);
+    }
+    for (dst, src) in rep.job_audits.iter_mut().zip(&other.job_audits) {
+        if let Some(a) = src {
+            dst.get_or_insert_with(crate::census::SurvivorAudit::default)
+                .merge(a);
+        }
+    }
+    rep.launches += other.launches;
+    rep.stage_syncs += other.stage_syncs;
+    rep.pipeline_syncs += other.pipeline_syncs;
+    rep.uploads += other.uploads;
+    rep.copy_stalls += other.copy_stalls;
+    rep.seed_table_ms += other.seed_table_ms;
+    rep.gap_ms += other.gap_ms;
+    rep.gap_n += other.gap_n;
+    for ((a, b), ms, c) in other.gap_pairs {
+        match rep.gap_pairs.iter_mut().find(|e| e.0 == (a, b)) {
+            Some(e) => {
+                e.1 += ms;
+                e.2 += c;
+            }
+            None => rep.gap_pairs.push(((a, b), ms, c)),
+        }
+    }
+    rep.gap_long_n += other.gap_long_n;
+    rep.gap_long_ms += other.gap_long_ms;
+    rep.prefetched_ms += other.prefetched_ms;
+    rep.index_standalone_ms += other.index_standalone_ms;
+    rep.hit_stats.merge(&other.hit_stats);
+    if let Some(a) = &other.audit {
+        rep.audit
+            .get_or_insert_with(crate::census::SurvivorAudit::default)
+            .merge(a);
+    }
+    rep.peak_used = rep.peak_used.max(other.peak_used);
+}
+
+/// What [`run_join_group`] gives an engine, made once for all workers that share the query.
+/// Without the join's features only `run_join_group` (gated) reads it.
+#[derive(Clone)]
+#[cfg_attr(
+    not(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    )),
+    allow(dead_code)
+)]
+struct GroupTables {
+    /// The blocks' buffers laid end to end.
+    reference: std::sync::Arc<PackedBin>,
+    /// The blocks' own seed tables merged into one.
+    merged: std::sync::Arc<SeedTable>,
+    /// Where each block's own lists end.
+    index_tables: std::sync::Arc<Vec<Vec<u32>>>,
+    /// Where each block begins.
+    offsets: Vec<u32>,
+    /// Each block's records as its own buffer has them.
+    block_chrs: Vec<Vec<Chr>>,
+}
+
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+fn group_tables(
+    group: &[plan::Visit],
+    reference_bins: &[plan::Bin],
+    ref_records: &[(String, Vec<u8>)],
+    shape: &Shape,
+    args: &RunArgs,
+    threads: usize,
+) -> Fallible<GroupTables> {
+    let mut records: Vec<(&str, &[u8])> = Vec::new();
+    let mut firsts = Vec::with_capacity(group.len() + 1);
+    for visit in group {
+        firsts.push(records.len());
+        for &id in &reference_bins[visit.bin].record_ids {
+            let (n, s) = &ref_records[id as usize];
+            records.push((n.as_str(), s.as_slice()));
+        }
+    }
+    firsts.push(records.len());
+    let packed_ref = PackedBin::build_reference(&records, &args.target_prefix, threads);
+    if packed_ref.buf.len() > u32::MAX as usize {
+        return Err("internal: a group's reference does not fit in 32 bits".into());
+    }
+    // Where each block begins, and its records as its own buffer has them.
+    let mut offsets = Vec::with_capacity(group.len());
+    let mut block_chrs: Vec<Vec<Chr>> = Vec::with_capacity(group.len());
+    let mut tables = Vec::with_capacity(group.len());
+    for of in firsts.windows(2) {
+        let chrs = &packed_ref.chrs[of[0]..of[1]];
+        let (Some(first), Some(last)) = (chrs.first(), chrs.last()) else {
+            return Err("internal: a reference block without records".into());
+        };
+        let (from, to) = (first.start, last.start + last.len as usize);
+        offsets.push(from as u32);
+        block_chrs.push(
+            chrs.iter()
+                .map(|c| Chr {
+                    start: c.start - from,
+                    ..c.clone()
+                })
+                .collect(),
+        );
+        tables.push(SeedTable::build_parallel(
+            &packed_ref.buf[from..to],
+            shape,
+            args.step,
+            threads,
+        ));
+    }
+    let merged = seed::merge_tables(&tables, &offsets, threads)?;
+    // Only where the blocks' lists end is needed from here on.
+    let index_tables = tables.into_iter().map(|t| t.index_table).collect();
+    Ok(GroupTables {
+        reference: std::sync::Arc::new(packed_ref),
+        merged: std::sync::Arc::new(merged),
+        index_tables: std::sync::Arc::new(index_tables),
+        offsets,
+        block_chrs,
+    })
+}
+
+/// What the workers of a run that share the query have in common. Without
+/// the join's features only `run_join_group` (gated) reads it.
+#[cfg_attr(
+    not(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    )),
+    allow(dead_code)
+)]
+struct QueryDeal {
+    shares: Shares,
+    /// For the group that begins with each reference block.
+    tables: Vec<Shared<GroupTables>>,
+    /// What the workers found for a query slot: each block's pass, and the counts.
+    parts: Parts<(Vec<Option<Pass>>, Stats)>,
+}
+
+impl QueryDeal {
+    /// For `workers` workers and the only job of a run, whose query bins are `slots` on
+    /// every reference bin.
+    fn new(
+        reference_bins: usize,
+        query_bins: &[plan::Bin],
+        slots: &[SlotEntry],
+        workers: usize,
+    ) -> Self {
+        let lens: Vec<u64> = slots
+            .iter()
+            .map(|entry| {
+                // With every record's separator.
+                let bin = &query_bins[entry.unit.query_bin as usize];
+                bin.total_bp + bin.record_ids.len() as u64
+            })
+            .collect();
+        Self {
+            shares: Shares::new(&lens, workers),
+            tables: (0..reference_bins).map(|_| Shared::new(workers)).collect(),
+            parts: Parts::new(),
+        }
+    }
+}
+
+/// A unit's pass from the passes of its parts, which are in the order of their chunks. There
+/// is none if a part has none.
+#[cfg(any(
+    test,
+    all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    )
+))]
+fn unite(parts: Vec<Option<Pass>>) -> Option<Pass> {
+    let mut parts = parts.into_iter();
+    let mut whole = parts.next()??;
+    for part in parts {
+        let part = part?;
+        whole.stats.hsps += part.stats.hsps;
+        for (to, (plus, minus)) in whole.intervals.iter_mut().zip(part.intervals) {
+            to.0.extend(plus);
+            to.1.extend(minus);
+        }
+    }
+    Some(whole)
+}
+
+/// A group of visits ([`plan::merge_visits`]) through the join as one reference
+/// block: the blocks' buffers laid end to end, which is what packing all their records at
+/// once gives, with the blocks' own seed tables merged into one. The HSPs are dealt back
+/// to the blocks, and every unit goes to the emitter under its own number, which puts the
+/// units in order by that number whenever they come.
+///
+/// With a `deal` the worker joins only the chunks in its share, and the last of a
+/// slot's workers puts their parts together and goes on with the slot's units.
+///
+/// Returns visits for the units that are left, for when this engine is gone: those with a
+/// chunk that ends at `--max-hits`, which needs the block's own table.
+/// Lifecycle counts are those of the blocks' visits, which this stands for.
+#[cfg(all(
+    feature = "find-hits-groups",
+    feature = "ref-loc-buckets",
+    feature = "gate-sieve"
+))]
+#[allow(clippy::too_many_arguments)]
+fn run_join_group(
+    device: usize,
+    worker: usize,
+    group: &[plan::Visit],
+    reference_bins: &[plan::Bin],
+    jobs: &[BatchJob<'_>],
+    slots: &[Vec<SlotEntry>],
+    ref_records: &[(String, Vec<u8>)],
+    shape: &Shape,
+    sub_mat: &[i32],
+    transitions: bool,
+    args: &RunArgs,
+    pack_ahead: bool,
+    pack_cache: Option<&PackCache>,
+    threads: usize,
+    device_seeds: bool,
+    contract: crate::gpu::ExecutionContract,
+    tx: &std::sync::mpsc::SyncSender<UnitOutput>,
+    run_started: Instant,
+    ctx: &std::sync::Arc<CudaContext>,
+    kernels: &crate::gpu::Kernels,
+    deal: Option<&QueryDeal>,
+    rep: &mut WorkerReport,
+) -> Fallible<Vec<plan::Visit>> {
+    let mut again: Vec<(usize, usize)> = Vec::new();
+    std::thread::scope(|scope| -> Fallible<()> {
+        let pack_query = |slot: usize| -> (std::sync::Arc<PackedBin>, Duration) {
+            let entry = &slots[group[0].bin][slot];
+            let job_input = &jobs[entry.job];
+            let qbin = &job_input.plan.query_bins[entry.unit.query_bin as usize];
+            let t = Instant::now();
+            let build = || {
+                std::sync::Arc::new(PackedBin::build(
+                    qbin.record_ids.iter().map(|&id| {
+                        let (n, s) = &job_input.qry_records[id as usize];
+                        (n.as_str(), s.as_slice())
+                    }),
+                    &args.query_prefix,
+                    true,
+                ))
+            };
+            let packed = match pack_cache.and_then(|c| c.get(entry.unit.query_bin as usize)) {
+                Some(cell) => cell.get_or_init(build).clone(),
+                None => build(),
+            };
+            (packed, t.elapsed())
+        };
+        let mine: Vec<usize> = group[0]
+            .queries
+            .clone()
+            .filter(|&slot| deal.is_none_or(|d| d.shares.workers_of(slot).contains(&worker)))
+            .collect();
+        // The first query is packed while the reference's tables are made.
+        let mut packed_ahead = mine
+            .first()
+            .filter(|_| pack_ahead)
+            .map(|&first| scope.spawn(move || pack_query(first)));
+        let t = Instant::now();
+        let make = |threads| group_tables(group, reference_bins, ref_records, shape, args, threads);
+        let GroupTables {
+            reference: packed_ref,
+            merged,
+            index_tables,
+            offsets,
+            block_chrs,
+        } = match deal {
+            None => make(threads)?,
+            // The others wait for the worker that makes them, so it takes their threads too.
+            Some(deal) => deal.tables[group[0].bin]
+                .get(|| make(resolve_threads(args.threads)).map_err(|e| e.to_string()))?,
+        };
+        rep.seed_table_ms += t.elapsed();
+        rep.lifecycle.seed_table_builds += group.len() as u32;
+        crate::gpu::join::grouped(group.len());
+        // With `--join`: before any device allocation (the engine below)
+        // and before the join's planes are made from this packed length.
+        if args.join {
+            refuse_long_join_plane("a merged reference group", packed_ref.block_len)?;
+        }
+
+        let cfg = EngineConfig {
+            index_table: &merged.index_table,
+            pos_table: &merged.pos_table,
+            ref_seq: &packed_ref.enc,
+            sub_mat,
+            seed_size: shape.size as u32,
+            xdrop: args.xdrop,
+            hspthresh: args.hspthresh,
+            noentropy: args.noentropy,
+            max_hits: contract.max_hits,
+            hit_capacity: contract.hit_capacity,
+            timing: args.time,
+            hsp_blocks: contract.hsp_blocks,
+            fold: fold_request(args, shape, transitions),
+        };
+        let mut engine = Engine::new(ctx, kernels, cfg, &mut rep.phases)?;
+        rep.lifecycle.engine_creations += group.len() as u32;
+        rep.lifecycle.reference_uploads += group.len() as u32;
+        engine.dump_raw = args.dump_raw.is_some();
+        engine.device_seeds = device_seeds;
+        engine.collect_hit_stats = args.hit_stats;
+        engine.ask_diagonal_runs(args.diagonal_runs);
+        engine.persistent_seed_buffers = !args.no_persistent_seed_buffers;
+        engine.async_stages = !args.no_async_stages;
+        // The device owns the merged tables now.
+        drop(merged);
+        {
+            use crate::gpu::context;
+            let t = Instant::now();
+            engine.context_build(context::Config {
+                test: context::Test::Proof,
+                free: context::free_positions(shape.size, &shape.pos)?,
+                raw: &packed_ref.buf[..packed_ref.block_len.min(packed_ref.buf.len())],
+                bytes_per_hit: plan::device_bytes_per_hit(
+                    shape.kmer_size,
+                    args.step,
+                    args.wga_chunk_size,
+                    transitions,
+                )?,
+                hits: false,
+                threads,
+                windows: args.join_windows,
+                blocks_not_merged: args.blocks_not_merged,
+                auto: false,
+                query_bases: largest_query_block_bases(jobs)?,
+            })?;
+            rep.phases.add("context tables", t.elapsed());
+        }
+        drop(packed_ref);
+        engine
+            .join_blocks(&index_tables, shape, transitions)
+            .map_err(|e| late_join_error(e, args.join_auto))?;
+        drop(index_tables);
+
+        for (n, &slot) in mine.iter().enumerate() {
+            let host_start_ms = run_started.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            let packed_q = match packed_ahead.take() {
+                Some(ahead) => {
+                    let (packed, standalone) = ahead.join().expect("query pack panicked");
+                    rep.phases
+                        .add_overlapped("query pack (standalone)", standalone);
+                    packed
+                }
+                None => pack_query(slot).0,
+            };
+            let pack_dur = t.elapsed();
+            rep.phases.add("query pack", pack_dur);
+            // With `--join`: before the query's planes are made (and
+            // before `q_block_len` below truncates to u32).
+            if args.join {
+                refuse_long_join_plane("a query block", packed_q.block_len)?;
+            }
+            if let Some(&next) = mine.get(n + 1).filter(|_| pack_ahead) {
+                packed_ahead = Some(scope.spawn(move || pack_query(next)));
+            }
+            let intervals =
+                sequence::intervals(packed_q.block_len, shape.size, args.lastz_interval_size);
+            let q_block_len = packed_q.block_len.saturating_sub(shape.size) as u32;
+            let t = Instant::now();
+            engine
+                .swap_query(&packed_q.enc, &packed_q.enc_rc)
+                .map_err(|e| late_join_error(e.into(), args.join_auto))?;
+            let swap_dur = t.elapsed();
+            rep.phases.add("swap_query", swap_dur);
+            {
+                let t = Instant::now();
+                engine
+                    .context_query(&packed_q.buf[..packed_q.block_len], &packed_q.rc)
+                    .map_err(|e| with_join_advice(e, args.join_auto))?;
+                rep.phases.add("context query planes", t.elapsed());
+            }
+            let qpass = QueryPass {
+                fwd: &packed_q.buf[..packed_q.block_len],
+                rc: &packed_q.rc,
+                intervals: &intervals,
+                q_block_len,
+            };
+            let mut batches = pass_batches(&qpass, args);
+            if let Some(deal) = deal {
+                batches.retain(|b| deal.shares.worker_of(slot, b.rev, b.range.0) == worker);
+            }
+            let gpu_before = engine.phases.gpu_ms();
+            let (mut passes, mut stats) = join_pass_group(
+                &mut engine,
+                &batches,
+                intervals.len(),
+                shape,
+                transitions,
+                threads,
+                &offsets,
+                args.join_auto,
+            )
+            .map_err(|e| {
+                format!(
+                    "merged unit ref_bins {:?} query slot {slot}: {e}",
+                    group.iter().map(|v| v.bin).collect::<Vec<_>>()
+                )
+            })?;
+            let busy_ms = engine.phases.gpu_ms() - gpu_before;
+            let host_end_ms = run_started.elapsed().as_secs_f64() * 1000.0;
+            let job = slots[group[0].bin][slot].job;
+            for sum in [&mut rep.stats, &mut rep.job_stats[job]] {
+                sum.seeds += stats.seeds;
+                sum.seed_hits += stats.seed_hits;
+                sum.raw_hsps += stats.raw_hsps;
+            }
+            if let Some(deal) = deal {
+                let of = deal.shares.workers_of(slot);
+                let of = of.end() - of.start() + 1;
+                let Some(parts) =
+                    deal.parts
+                        .hand_in((group[0].bin, slot), worker, of, (passes, stats))?
+                else {
+                    // Another worker is still at its part, and goes on with them.
+                    continue;
+                };
+                stats = Stats::default();
+                let mut blocks: Vec<Vec<Option<Pass>>> = group.iter().map(|_| Vec::new()).collect();
+                for (passes, counts) in parts {
+                    stats.seeds += counts.seeds;
+                    stats.seed_hits += counts.seed_hits;
+                    stats.raw_hsps += counts.raw_hsps;
+                    for (block, pass) in blocks.iter_mut().zip(passes) {
+                        block.push(pass);
+                    }
+                }
+                passes = blocks.into_iter().map(unite).collect();
+            }
+            // In the rows of `--time` they stand with the first of the units, and so does the
+            // time on the device.
+            let mut counts = Some((stats, busy_ms));
+            for (b, pass) in passes.into_iter().enumerate() {
+                let visit = &group[b];
+                let entry = &slots[visit.bin][slot];
+                let unit = &entry.unit;
+                let qbin = &jobs[entry.job].plan.query_bins[unit.query_bin as usize];
+                let rbin = &reference_bins[visit.bin];
+                debug_assert_eq!(unit.reference_bin, rbin.id);
+                debug_assert_eq!(unit.query_bin, slots[group[0].bin][slot].unit.query_bin);
+                let Some(pass) = pass else {
+                    again.push((visit.bin, slot));
+                    continue;
+                };
+                rep.stats.hsps += pass.stats.hsps;
+                rep.job_stats[entry.job].hsps += pass.stats.hsps;
+                rep.lifecycle.work_units_executed += 1;
+                // The slot's one swap served this unit too: swaps are
+                // counted per executed unit, as the lifecycle invariant
+                // (swaps == units) expects.
+                rep.lifecycle.query_swaps += 1;
+                if args.time {
+                    let (counts, gpu_ms) = counts.take().unwrap_or_default();
+                    rep.ledger.push(UnitLedgerRow {
+                        job: entry.job,
+                        ordinal: unit.ordinal,
+                        worker,
+                        device,
+                        reference_bin: rbin.id,
+                        query_bin: qbin.id,
+                        reference_bp: rbin.total_bp,
+                        query_bp: qbin.total_bp,
+                        gpu_ms,
+                        host_start_ms,
+                        host_end_ms,
+                        pack_ms: pack_dur.as_secs_f64() * 1000.0,
+                        swap_ms: swap_dur.as_secs_f64() * 1000.0,
+                        seeds: counts.seeds,
+                        hits: counts.seed_hits,
+                        raw_hsps: counts.raw_hsps,
+                        hsps: pass.stats.hsps,
+                    });
+                }
+                tx.send(UnitOutput {
+                    job: entry.job,
+                    ordinal: unit.ordinal,
+                    reference_bin: rbin.id,
+                    query_bin: qbin.id,
+                    ref_chrs: block_chrs[b].clone(),
+                    query_chrs: packed_q.chrs.clone(),
+                    rc_chrs: packed_q.rc_chrs.clone(),
+                    pass,
+                })
+                .map_err(|_| "emitter stopped receiving work units")?;
+            }
+        }
+        rep.launches += engine.launches;
+        rep.stage_syncs += engine.stage_syncs();
+        rep.pipeline_syncs += engine.pipeline_syncs();
+        let (u, st) = engine.seed_copy_stats();
+        rep.uploads += u;
+        rep.copy_stalls += st;
+        rep.peak_used = rep.peak_used.max(engine.peak_used);
+        {
+            let (g, n, _, _) = engine.stage_gaps();
+            rep.gap_ms += g;
+            rep.gap_n += n;
+            for ((a, b), ms, c) in engine.gap_pairs() {
+                match rep.gap_pairs.iter_mut().find(|e| e.0 == (a, b)) {
+                    Some(e) => {
+                        e.1 += ms;
+                        e.2 += c;
+                    }
+                    None => rep.gap_pairs.push(((a, b), ms, c)),
+                }
+            }
+            let (ln, lms) = engine.discarded_gaps();
+            rep.gap_long_n += ln;
+            rep.gap_long_ms += lms;
+        }
+        engine.finish_bucket_autotune();
+        rep.phases.merge(&engine.phases);
+        Ok(())
+    })?;
+    // Block by block, so that each one's table is built once for neighbouring queries.
+    again.sort_unstable();
+    let mut visits: Vec<plan::Visit> = Vec::new();
+    for (bin, slot) in again {
+        match visits.last_mut() {
+            Some(v) if v.bin == bin && v.queries.end == slot => v.queries.end += 1,
+            _ => visits.push(plan::Visit {
+                bin,
+                queries: slot..slot + 1,
+            }),
+        }
+    }
+    Ok(visits)
+}
+
 /// Runs one worker's visits on `device`, streaming finished units to the
 /// emitter (build/upload each visited reference once, reuse it
 /// across its slice; no GPU is shared for performance).
@@ -2336,6 +3740,10 @@ fn run_bins(
     pack_ahead: bool,
     // Round 126: the run's query bins, packed once and kept ([`PackCache`]).
     pack_cache: Option<&PackCache>,
+    // Reference blocks whose per-block fall-back line a worker has printed
+    // in this run. Shared by the run's workers (one line per block per run);
+    // visits of a block still fall back on their own.
+    announced_blocks: &std::sync::Mutex<std::collections::HashSet<u32>>,
     threads: usize,
     // Round 69: the device seeder is worth -20.3% of 2-GPU wall and a loss on one GPU,
     // so the executor decides per run rather than the build deciding once.
@@ -2344,9 +3752,17 @@ fn run_bins(
     // Round 95: when set, each visit loads its bin from this on-disk index
     // instead of building it. `None` is the unchanged build path.
     index: Option<(&std::path::Path, &crate::index::IndexManifest)>,
+    // Every visit is every worker's, and the workers share the query.
+    deal: Option<&QueryDeal>,
     tx: &std::sync::mpsc::SyncSender<UnitOutput>,
     run_started: Instant,
 ) -> Fallible<WorkerReport> {
+    #[cfg(not(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    )))]
+    let _ = announced_blocks;
     let mut rep = WorkerReport {
         job_stats: vec![Stats::default(); jobs.len()],
         job_hit_stats: (0..jobs.len()).map(|_| HitStats::default()).collect(),
@@ -2363,6 +3779,34 @@ fn run_bins(
     // reference visit (about a second each where the driver cannot cache them).
     let kernels = crate::gpu::Kernels::load(&ctx, &mut rep.phases)?;
 
+    // The visits that the join takes together. A group is done where its first
+    // visit is, and the loop below goes on behind it.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    let merge_groups: Vec<std::ops::Range<usize>> =
+        if join_merge_eligible(args, jobs, index.is_some()) {
+            plan::merge_visits(
+                visits,
+                // With every record's separator.
+                |bin| {
+                    let bin = &reference_bins[bin];
+                    bin.total_bp + bin.record_ids.len() as u64
+                },
+                args.join_merge,
+            )
+        } else {
+            Vec::new()
+        };
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    let mut skip_until = 0usize;
+
     // A reference bin's pack + seed table is host work the GPU cannot hide: it
     // all happens before that bin's first kernel (3.0 s of a 196 s L4 multi5 run
     // on 16 CPUs, 15.4 s of the same run on 4). Build bin k+1 on a worker thread
@@ -2372,6 +3816,85 @@ fn run_bins(
     let mut pending: Option<(PackedBin, SeedTable)> = None;
 
     for (visit_index, visit) in visits.iter().enumerate() {
+        #[cfg(all(
+            feature = "find-hits-groups",
+            feature = "ref-loc-buckets",
+            feature = "gate-sieve"
+        ))]
+        if visit_index < skip_until {
+            continue;
+        }
+        #[cfg(all(
+            feature = "find-hits-groups",
+            feature = "ref-loc-buckets",
+            feature = "gate-sieve"
+        ))]
+        if let Some(range) = merge_groups
+            .iter()
+            .find(|r| r.start == visit_index && (r.end - r.start >= 2 || deal.is_some()))
+            .cloned()
+        {
+            // Made ahead for this visit by itself.
+            drop(pending.take());
+            let left = run_join_group(
+                device,
+                worker,
+                &visits[range.clone()],
+                reference_bins,
+                jobs,
+                slots,
+                ref_records.expect("reference records are present without --index"),
+                shape,
+                sub_mat,
+                transitions,
+                args,
+                pack_ahead,
+                pack_cache,
+                threads,
+                device_seeds,
+                contract,
+                tx,
+                run_started,
+                &ctx,
+                &kernels,
+                deal,
+                &mut rep,
+            )?;
+            if !left.is_empty() {
+                let mut each = args.clone();
+                each.join_merge = 0;
+                let report = run_bins(
+                    device,
+                    worker,
+                    &left,
+                    reference_bins,
+                    jobs,
+                    slots,
+                    ref_records,
+                    shape,
+                    sub_mat,
+                    transitions,
+                    &each,
+                    prefetch,
+                    pack_ahead,
+                    pack_cache,
+                    announced_blocks,
+                    threads,
+                    device_seeds,
+                    contract,
+                    index,
+                    None,
+                    tx,
+                    run_started,
+                )?;
+                merge_fallback_report(&mut rep, report);
+            }
+            skip_until = range.end;
+            continue;
+        }
+        if deal.is_some() {
+            return Err("internal: a visit that all workers share is in no group".into());
+        }
         let rbin = &reference_bins[visit.bin];
         let t = Instant::now();
         let (mut packed_ref, table) = match pending.take() {
@@ -2405,6 +3928,19 @@ fn run_bins(
         } else {
             rep.lifecycle.seed_table_builds += 1;
         }
+        // The join's
+        // planes are made below only in this feature set, for the proof test;
+        // refuse a packed block past the bound before the engine allocates,
+        // whenever `join` is set. (Backstop: `run_core`/`run_batch` refuse
+        // the plan's blocks earlier on both paths when `join` is set.)
+        if cfg!(all(
+            feature = "find-hits-groups",
+            feature = "ref-loc-buckets",
+            feature = "gate-sieve"
+        )) && args.join
+        {
+            refuse_long_join_plane("a reference block", packed_ref.block_len)?;
+        }
 
         let cfg = EngineConfig {
             index_table: &table.index_table,
@@ -2425,12 +3961,87 @@ fn run_bins(
         };
         let mut engine = Engine::new(&ctx, &kernels, cfg, &mut rep.phases)?;
         rep.lifecycle.engine_creations += 1;
-        engine.dump_raw = args.dump_raw.is_some();
-        engine.device_seeds = device_seeds;
-        engine.collect_hit_stats = args.hit_stats;
-        engine.ask_diagonal_runs(args.diagonal_runs);
-        engine.persistent_seed_buffers = !args.no_persistent_seed_buffers;
-        engine.async_stages = !args.no_async_stages;
+        apply_engine_settings(&mut engine, args, device_seeds);
+        #[allow(unused_mut)]
+        let mut visit_off_args: Option<RunArgs> = None;
+        #[cfg(all(
+            feature = "find-hits-groups",
+            feature = "ref-loc-buckets",
+            feature = "gate-sieve"
+        ))]
+        if args.join {
+            use crate::gpu::context;
+            let t = Instant::now();
+            let built = engine.context_build(context::Config {
+                test: context::Test::Proof,
+                free: context::free_positions(shape.size, &shape.pos)?,
+                raw: &packed_ref.buf[..packed_ref.block_len.min(packed_ref.buf.len())],
+                bytes_per_hit: plan::device_bytes_per_hit(
+                    shape.kmer_size,
+                    args.step,
+                    args.wga_chunk_size,
+                    transitions,
+                )?,
+                hits: true,
+                threads,
+                windows: args.join_windows,
+                blocks_not_merged: args.blocks_not_merged,
+                auto: args.join_auto,
+                query_bases: largest_query_block_bases(jobs)?,
+            });
+            match built {
+                Ok(()) => rep.phases.add("context tables", t.elapsed()),
+                Err(e)
+                    if args.join_auto
+                        && e.downcast_ref::<context::ProofTablesRefusal>().is_some() =>
+                {
+                    let reason = join_refusal_without_advice(&e.to_string()).to_string();
+                    let effective = auto_off_args(args, reason.clone());
+                    if let Some(text) = plain_diagonal_runs_refusal(&effective) {
+                        return Err(text.into());
+                    }
+                    rep.phases.add("context tables", t.elapsed());
+                    rep.lifecycle.fallback_visits += 1;
+                    rep.lifecycle.reference_uploads += engine.reference_uploads();
+                    let first_announcement = announced_blocks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(rbin.id);
+                    if first_announcement {
+                        eprintln!(
+                            "hspz lossless join: not used for the reference block {} ({reason}): the path without it writes the same segment files",
+                            rbin.id
+                        );
+                    }
+                    drop(engine);
+                    let cfg = EngineConfig {
+                        index_table: &table.index_table,
+                        pos_table: &table.pos_table,
+                        ref_seq: &packed_ref.enc,
+                        sub_mat,
+                        seed_size: shape.size as u32,
+                        xdrop: effective.xdrop,
+                        hspthresh: effective.hspthresh,
+                        noentropy: effective.noentropy,
+                        max_hits: contract.max_hits,
+                        hit_capacity: contract.hit_capacity,
+                        timing: effective.time,
+                        hsp_blocks: contract.hsp_blocks,
+                        fold: fold_request(&effective, shape, transitions),
+                    };
+                    let mut rebuilt = Engine::new(&ctx, &kernels, cfg, &mut rep.phases)?;
+                    rep.lifecycle.engine_creations += 1;
+                    apply_engine_settings(&mut rebuilt, &effective, device_seeds);
+                    engine = rebuilt;
+                    visit_off_args = Some(effective);
+                }
+                Err(e) => return Err(with_auto_join_suffix(e, args.join_auto)),
+            }
+        }
+        let args: &RunArgs = match &visit_off_args {
+            Some(effective) => effective,
+            None => args,
+        };
 
         // The device owns the tables and the encoded reference now, and nothing
         // host-side reads them again — only the bin-local `Chr` table is still
@@ -2535,6 +4146,19 @@ fn run_bins(
                 // What the unit waited for: the whole pack, or what was left of it.
                 let pack_dur = t.elapsed();
                 rep.phases.add("query pack", pack_dur);
+                // Before the query's planes are made below (and before
+                // `q_block_len` truncates to u32), for the proof test,
+                // whenever `join` is set. (Backstop: `run_core`/`run_batch`
+                // refuse the plan's blocks earlier on both paths when
+                // `join` is set.)
+                if cfg!(all(
+                    feature = "find-hits-groups",
+                    feature = "ref-loc-buckets",
+                    feature = "gate-sieve"
+                )) && args.join
+                {
+                    refuse_long_join_plane("a query block", packed_q.block_len)?;
+                }
                 if pack_ahead && slot + 1 < visit.queries.end {
                     packed_ahead = Some(scope.spawn(move || pack_query(slot + 1)));
                 }
@@ -2546,9 +4170,34 @@ fn run_bins(
                 let q_block_len = packed_q.block_len.saturating_sub(shape.size) as u32;
 
                 let t = Instant::now();
+                #[cfg(all(
+                    feature = "find-hits-groups",
+                    feature = "ref-loc-buckets",
+                    feature = "gate-sieve"
+                ))]
+                engine
+                    .swap_query(&packed_q.enc, &packed_q.enc_rc)
+                    .map_err(|e| late_join_error(e.into(), args.join_auto))?;
+                #[cfg(not(all(
+                    feature = "find-hits-groups",
+                    feature = "ref-loc-buckets",
+                    feature = "gate-sieve"
+                )))]
                 engine.swap_query(&packed_q.enc, &packed_q.enc_rc)?;
                 let swap_dur = t.elapsed();
                 rep.phases.add("swap_query", swap_dur);
+                #[cfg(all(
+                    feature = "find-hits-groups",
+                    feature = "ref-loc-buckets",
+                    feature = "gate-sieve"
+                ))]
+                if args.join {
+                    let t = Instant::now();
+                    engine
+                        .context_query(&packed_q.buf[..packed_q.block_len], &packed_q.rc)
+                        .map_err(|e| with_join_advice(e, args.join_auto))?;
+                    rep.phases.add("context query planes", t.elapsed());
+                }
                 let qpass = QueryPass {
                     fwd: &packed_q.buf[..packed_q.block_len],
                     rc: &packed_q.rc,
@@ -2735,9 +4384,27 @@ fn run_bins(
 // ---------------------------------------------------------------------------
 // run
 
-pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallible<Stats> {
+/// Runs one `run` command from arguments that are already parsed and
+/// settled (`RunArgs::settle_join_options`).
+pub fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallible<Stats> {
+    let stats = run_core(args, pre_main_ms, started)?;
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    if args.join {
+        crate::gpu::join::report();
+    }
+    Ok(stats)
+}
+
+fn run_core(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallible<Stats> {
     // A 2bit input is decoded on the run's threads.
     crate::sequence::set_reader_threads(resolve_threads(args.threads));
+    if let Some(reason) = args.join_auto_off.as_deref() {
+        print_auto_join_off(reason);
+    }
     if args.paired {
         return crate::paired::run(args, pre_main_ms, started);
     }
@@ -2787,6 +4454,33 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
     // Shared config, parsed once.
     let shape = Shape::parse(&args.seed)?;
     let sub_mat = scoring::build_sub_mat(&args.ambiguous, args.xdrop, args.scoring.as_deref())?;
+    // A run through the lossless join stops here, before
+    // the inputs are read and before any device allocation of the run (the
+    // CUDA context and devices are opened later in this function), when a
+    // score, the X-drop or the threshold is outside the range in which the
+    // proof is exact. The per-block presence of other symbols is not known
+    // yet at this point, so both are asked as true, the stricter question;
+    // `gpu::context` asks again per block with the presence there.
+    // The threshold checked inside is the converted one the engine compares
+    // with (`keep_threshold`), as `gpu::context` checks again per block. A
+    // program-chosen join switches off here on a refusal, with its reason
+    // printed once; the effective arguments carry the run from here.
+    let early_off_args = early_auto_join_off(args, &sub_mat)?;
+    let args: &RunArgs = match &early_off_args {
+        Some(effective) => effective,
+        None => args,
+    };
+    // The table of diagonal runs drops segments below a threshold of 0, so a plain run that would
+    // switch it on is refused here, before any device work. With
+    // `--dump-raw` or `--hit-stats` the engine never uses the table, and
+    // there is no refusal (`plain_diagonal_runs_refused`).
+    // `HSPZ_DIAGONAL_RUNS=check` is refused too: it writes the
+    // second pass's output and compares only records with a positive score.
+    if !args.join
+        && let Some(text) = plain_diagonal_runs_refusal(args)
+    {
+        return Err(text.into());
+    }
     let transitions = !args.notransition;
 
     // Load the query as raw records — no block-size guard. With `--index`
@@ -2848,6 +4542,39 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
         None => record_meta(ref_records),
     };
     let qry_meta = record_meta(&qry_records);
+
+    // The inputs are in memory and nothing in
+    // this function has read the merge yet — the plan,
+    // `join_merge_shape`/`join_merge_eligible` and every other reader
+    // of `join_merge`/`join_windows`/`join_deal_query` below (and in the
+    // workers, which receive this `args`) — so the decision shadows `args`
+    // with its effective copy here.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    let unmerged_args;
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    let args: &RunArgs = {
+        match unmerged_join_args(
+            args,
+            &sub_mat,
+            || ref_records.iter().map(|(_, s)| s.as_slice()),
+            || qry_records.iter().map(|(_, s)| s.as_slice()),
+            &mut phases,
+        ) {
+            Some(effective) => {
+                unmerged_args = effective;
+                &unmerged_args
+            }
+            None => args,
+        }
+    };
 
     // Manifest replay: every check that does not need the GPU — format,
     // software fingerprint (now including the executable hash), input
@@ -2914,11 +4641,28 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
     let (_devices_open, free) = crate::gpu::open_devices(probe)?;
     // `min(gpus, n_records)` overcharges when the plan has fewer bins than records;
     // tighten it only if that is ever measured to reject a run that would have fit.
-    // HSPZ_WORKER_CAP=units may start up to `--gpus` workers, so the budget assumes that many.
+    // HSPZ_WORKER_CAP=units may start up to `--gpus` workers, so the budget assumes that many, and
+    // workers that share the query are as many whatever the cap is.
     let workers_upper = match worker_cap {
+        WorkerCap::Bins if !args.join_deal_query => args.gpus.max(1).min(ref_meta.len().max(1)),
+        _ => args.gpus.max(1),
+    };
+    // The count this run would use without dealing.
+    let workers_without_deal = match worker_cap {
         WorkerCap::Bins => args.gpus.max(1).min(ref_meta.len().max(1)),
         WorkerCap::Units => args.gpus.max(1),
     };
+    if let Some(refusal) = join_deal_budget_refusal(
+        args.join_deal_query,
+        workers_upper,
+        workers_without_deal,
+        devices,
+        ref_meta.len(),
+        free,
+        loaded_manifest.is_some(),
+    ) {
+        return Err(refusal.into());
+    }
     let budget = plan::worker_device_budget(free, workers_upper, devices);
     // `-B 0` is the automatic layout, resolved here before planning. It needs
     // LPT bins, so `--kegalign-bins` (sequential fill) is rejected in every
@@ -3016,21 +4760,45 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
             (plan, worst, contract, args.seq_block_size as u64, q_target)
         }
     };
+    // The plan exists now,
+    // before the dumps below and before the emitter/sink is made much
+    // later, so refuse a packed block past the join bound by name here (for
+    // the proof test), whenever `join` is set. Merged
+    // groups are checked again once the
+    // workers' visits are known, below; the guards in `run_bins` and
+    // `run_join_group` remain as backstops.
+    let plan_off_args = if cfg!(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    )) && args.join
+    {
+        auto_off_on_refusal(args, refuse_long_join_plan(&plan))?
+    } else {
+        None
+    };
+    let args: &RunArgs = match &plan_off_args {
+        Some(effective) => effective,
+        None => args,
+    };
+    if plan_off_args.is_some()
+        && let Some(text) = plain_diagonal_runs_refusal(args)
+    {
+        return Err(text.into());
+    }
     // Physical capacity from the frozen/chosen plan at H under the same
     // per-worker budget; never replans. Clamped to the kernel-safe ceiling.
-    {
-        let candidate = plan::max_hit_capacity(
-            &plan,
-            budget,
-            shape.kmer_size,
-            args.step,
-            contract.max_hits,
-            args.wga_chunk_size,
-            transitions,
-        )?;
-        contract.hit_capacity =
-            crate::gpu::clamp_hit_capacity(contract.max_hits, candidate, contract.hsp_blocks)?;
-    }
+    let candidate = plan::max_hit_capacity(
+        &plan,
+        budget,
+        shape.kmer_size,
+        args.step,
+        contract.max_hits,
+        args.wga_chunk_size,
+        transitions,
+    )?;
+    contract.hit_capacity =
+        crate::gpu::clamp_hit_capacity(contract.max_hits, candidate, contract.hsp_blocks)?;
     phases.add("plan", t.elapsed());
 
     // Round 95: `--index` does not change the planner. The plan above is
@@ -3109,28 +4877,51 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
     // round-90 unit partition. `cost(R) = reference_bp x total_query_bp` is
     // monotone in the bin's own bp — LPT on `total_bp` is the same schedule with
     // less arithmetic (plan::assign_bins). W = 1 always takes today's path.
+    // Round 96: the single-query caller supplies one job to the shared
+    // executor; its slot lists reproduce ordinal order per bin.
+    let single_jobs = [BatchJob {
+        plan: &plan,
+        qry_records: &qry_records,
+    }];
+    let single_slots = build_slot_lists(&plan.reference_bins, &single_jobs);
+    // Every worker has all units and joins its share of the chunks of each, so there
+    // may be more workers than units, and equal shares are asked for whatever the cards are.
+    let query_shares = args.join_deal_query
+        && args.gpus > 1
+        && !plan.units.is_empty()
+        && join_merge_eligible(args, &single_jobs, index_ctx.is_some());
     let devices = crate::gpu::device_count().max(1);
     let bin_workers = capped_workers(args.gpus, plan.reference_bins.len(), 0, WorkerCap::Bins);
-    let mut workers = capped_workers(
-        args.gpus,
-        plan.reference_bins.len(),
-        plan.units.len(),
-        worker_cap,
-    );
+    let mut workers = if query_shares {
+        args.gpus
+    } else {
+        capped_workers(
+            args.gpus,
+            plan.reference_bins.len(),
+            plan.units.len(),
+            worker_cap,
+        )
+    };
     // Round 90b: query each device the run will use (worker `w` maps to
     // `w % devices`, so the used ordinals are `0..min(workers, devices)`) once,
     // before any worker spawns. Only auto needs the profiles; a forced value
     // short-circuits in `partition_policy` without them.
-    let profiles: Vec<DeviceProfile> = if unit_env.is_none() && workers > 1 {
+    let profiles: Vec<DeviceProfile> = if unit_env.is_none() && workers > 1 && !query_shares {
         (0..workers.min(devices))
             .map(|d| crate::gpu::device_profile(d as i32))
             .collect::<Result<_, _>>()?
     } else {
         Vec::new()
     };
-    let (unit_enabled, reason) = partition_policy(unit_env.as_deref(), workers, &profiles)?;
+    let (unit_enabled, reason) = if query_shares {
+        (false, "--join-deal query".to_owned())
+    } else {
+        partition_policy(unit_env.as_deref(), workers, &profiles)?
+    };
     let use_units = unit_enabled && workers > 1;
-    if !use_units && workers > bin_workers {
+    if query_shares {
+        // Nothing of what follows is asked.
+    } else if !use_units && workers > bin_workers {
         // Only a request by name is worth a line; the default just falls back.
         if std::env::var("HSPZ_WORKER_CAP").is_ok() {
             eprintln!(
@@ -3146,13 +4937,32 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
             plan.reference_bins.len()
         );
     }
-    if !use_units && workers > 1 && unit_cost_env.is_some() && unit_cost != UnitCost::Count {
+    if !use_units
+        && !query_shares
+        && workers > 1
+        && unit_cost_env.is_some()
+        && unit_cost != UnitCost::Count
+    {
         eprintln!(
             "note: HSPZ_UNIT_COST={} has no effect: the whole-bin policy is in use",
             unit_cost.label()
         );
     }
-    let part: Vec<Vec<plan::Visit>> = if use_units {
+    let deal = query_shares.then(|| {
+        QueryDeal::new(
+            plan.reference_bins.len(),
+            &plan.query_bins,
+            &single_slots[0],
+            workers,
+        )
+    });
+    let part: Vec<Vec<plan::Visit>> = if query_shares {
+        let all = plan.reference_bins.iter().map(|bin| plan::Visit {
+            bin: bin.id as usize,
+            queries: 0..plan.query_bins.len(),
+        });
+        vec![all.collect(); workers]
+    } else if use_units {
         match single_query_slot_costs(&unit_cost, unit_hits_table.as_deref(), &plan, &qry_records)?
         {
             // Unset / `count`: the v0.0.4 call, unchanged.
@@ -3182,8 +4992,42 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
             })
             .collect()
     };
+    // The workers' visits
+    // are known now, so the merged groups `run_bins` will take can be formed
+    // exactly as it forms them and each checked against the join bound here,
+    // whenever `join` is set. This follows the
+    // `--dump-plan` and `--dump-manifest` writes above (complete, correct
+    // files) and precedes the emitter and the sinks below. A group's packed
+    // length is its bins' `total_bp + records` summed, less the one trailing
+    // separator the pack drops. The guards in `run_join_group` remain as
+    // backstops.
+    let group_off_args = if cfg!(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    )) && args.join
+        && join_merge_eligible(args, &single_jobs, index_ctx.is_some())
+    {
+        auto_off_on_refusal(
+            args,
+            refuse_long_join_groups(args, &plan.reference_bins, &part, true, deal.is_some()),
+        )?
+    } else {
+        None
+    };
+    let args: &RunArgs = match &group_off_args {
+        Some(effective) => effective,
+        None => args,
+    };
+    if group_off_args.is_some()
+        && let Some(text) = plain_diagonal_runs_refusal(args)
+    {
+        return Err(text.into());
+    }
     // Distinct reference bins per worker: the host peak counts one bin build at
-    // a time, never multiplied by the replica count.
+    // a time, never multiplied by the replica count. Workers that share the query
+    // take one set of tables, but each repeats by itself, with tables of
+    // its own, the units it put together in which a chunk ended at `--max-hits`.
     let visit_bins: Vec<Vec<u32>> = part
         .iter()
         .map(|visits| {
@@ -3196,7 +5040,9 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
     let total_visits: usize = part.iter().map(Vec::len).sum();
     eprintln!(
         "schedule: policy={} W={workers} visits={total_visits} extra_replicas={} ({reason})",
-        if use_units {
+        if query_shares {
+            "query-shares"
+        } else if use_units {
             "unit-partition"
         } else {
             "whole-bin"
@@ -3204,6 +5050,21 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
         total_visits.saturating_sub(plan.reference_bins.len())
     );
     for (x, visits) in part.iter().enumerate() {
+        if let Some(deal) = &deal {
+            let slots: Vec<String> = (0..plan.query_bins.len())
+                .filter(|&slot| deal.shares.workers_of(slot).contains(&x))
+                .map(|slot| format!("Q{slot}"))
+                .collect();
+            eprintln!(
+                "schedule: worker {x} device {}: share {} of {} of the query, in {}; all {} reference blocks",
+                x % devices,
+                x + 1,
+                deal.shares.workers(),
+                slots.join(" "),
+                visits.len()
+            );
+            continue;
+        }
         let units: usize = visits.iter().map(|t| t.queries.len()).sum();
         let desc = visits
             .iter()
@@ -3356,13 +5217,6 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
     }
 
     let (tx, rx) = std::sync::mpsc::sync_channel::<UnitOutput>(2 * workers);
-    // Round 96: the single-query caller supplies one job to the shared
-    // executor; its slot lists reproduce ordinal order per bin.
-    let single_jobs = [BatchJob {
-        plan: &plan,
-        qry_records: &qry_records,
-    }];
-    let single_slots = build_slot_lists(&plan.reference_bins, &single_jobs);
     // With `--index` every visit loads its bin; the FASTA bytes are
     // unreachable, so the workers get `None` (the background verifier checked
     // the file instead).
@@ -3371,10 +5225,12 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
     } else {
         Some(ref_records)
     };
+    let announced_blocks = std::sync::Mutex::new(std::collections::HashSet::new());
     let reports = std::thread::scope(|scope| -> Fallible<Vec<WorkerReport>> {
         let mut handles = Vec::new();
         for (w, visits) in part.iter().enumerate() {
             let tx = tx.clone();
+            let announced_blocks = &announced_blocks;
             let (reference_bins, jobs, slots, ref_records, shape, sub_mat) = (
                 &plan.reference_bins,
                 &single_jobs[..],
@@ -3386,6 +5242,7 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
             // `Box<dyn Error>` is not `Send`, so a worker reports failure as a
             // string and the caller turns it back into an error.
             let pack_cache = pack_cache.as_ref();
+            let deal = deal.as_ref();
             handles.push(scope.spawn(move || {
                 run_bins(
                     w % devices,
@@ -3402,10 +5259,12 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
                     prefetch,
                     pack_ahead,
                     pack_cache,
+                    announced_blocks,
                     per_worker,
                     device_seeds,
                     contract,
                     index_ref,
+                    deal,
                     &tx,
                     started,
                 )
@@ -3593,6 +5452,10 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
             eprintln!(
                 "unit ledger: worker {x} self-check unit_busy_sum={busy:.2} ms gpu_busy={gpu:.2} ms"
             );
+            if deal.is_some() {
+                // A unit stands with the worker that put its parts together.
+                continue;
+            }
             let tol = 0.01 * gpu.max(1e-9);
             if (busy - gpu).abs() > tol {
                 eprintln!(
@@ -3605,7 +5468,11 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
 
     for (x, r) in reports.iter().enumerate() {
         let vw = part[x].len() as u32;
-        let uw: u32 = part[x].iter().map(|t| t.queries.len() as u32).sum();
+        let uw: u32 = match &deal {
+            None => part[x].iter().map(|t| t.queries.len() as u32).sum(),
+            // Whoever puts a unit's parts together counts it. All of them are checked below.
+            Some(_) => r.lifecycle.work_units_executed,
+        };
         r.lifecycle
             .check(vw, uw)
             .map_err(|e| format!("worker {x}: {e}"))?;
@@ -3630,6 +5497,7 @@ pub(crate) fn run(args: &RunArgs, pre_main_ms: f64, started: Instant) -> Fallibl
         lifecycle.seed_table_builds += r.lifecycle.seed_table_builds;
         lifecycle.index_loads += r.lifecycle.index_loads;
         lifecycle.engine_creations += r.lifecycle.engine_creations;
+        lifecycle.fallback_visits += r.lifecycle.fallback_visits;
         lifecycle.reference_uploads += r.lifecycle.reference_uploads;
         lifecycle.query_swaps += r.lifecycle.query_swaps;
         lifecycle.work_units_executed += r.lifecycle.work_units_executed;
@@ -4145,9 +6013,32 @@ fn run_batch(
         .as_ref()
         .ok_or("--query-list is required for batch mode")?;
     let job_paths = read_query_list(list_path)?;
+    // Merging takes one query. A list of one
+    // job merges exactly as a single `--query` does; more than one is refused
+    // here, where the count is known, before any output is opened.
+    if job_paths.len() > 1 && args.join_merge > 0 {
+        return Err(format!(
+            "--join-merge takes one query: the list has {}",
+            job_paths.len()
+        )
+        .into());
+    }
 
     let shape = Shape::parse(&args.seed)?;
     let sub_mat = scoring::build_sub_mat(&args.ambiguous, args.xdrop, args.scoring.as_deref())?;
+    // The same early range check as `run_core`,
+    // after this path's matrix is built and before the reference is read or
+    // any device work; the converted threshold, as there.
+    let early_off_args = early_auto_join_off(args, &sub_mat)?;
+    let args: &RunArgs = match &early_off_args {
+        Some(effective) => effective,
+        None => args,
+    };
+    if !args.join
+        && let Some(text) = plain_diagonal_runs_refusal(args)
+    {
+        return Err(text.into());
+    }
     let transitions = !args.notransition;
 
     // With `--index` the MANIFEST supplies the reference records for planning;
@@ -4259,6 +6150,42 @@ fn run_batch(
         worsts.push(worst);
         plan_ms += tp.elapsed();
     }
+    // The same merged-block decision as `run_core`, now
+    // that every job's query records are in memory and before any reader of
+    // the merge fields below (the plan dumps, the long-plane refusals and
+    // the workers, which receive this `args`). Merging can be in force here
+    // only for a list of one job: a longer list with `join_merge > 0` was
+    // refused above, and `join_merge_eligible` asks for one job.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    let unmerged_args;
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    let args: &RunArgs = {
+        match unmerged_join_args(
+            args,
+            &sub_mat,
+            || ref_records.iter().map(|(_, s)| s.as_slice()),
+            || {
+                qry_records_list
+                    .iter()
+                    .flat_map(|recs| recs.iter().map(|(_, s)| s.as_slice()))
+            },
+            &mut *phases,
+        ) {
+            Some(effective) => {
+                unmerged_args = effective;
+                &unmerged_args
+            }
+            None => args,
+        }
+    };
     let tp = Instant::now();
     // The reference bins must be identical across all jobs — abort before any
     // GPU work, naming the job.
@@ -4359,6 +6286,39 @@ fn run_batch(
     }
     plan_ms += tp.elapsed();
     phases.add("plan", plan_ms);
+
+    // The length refusal for
+    // every job's plan, whenever `join` is set, before any dump or output
+    // of the batch is made (the
+    // plan and manifest dumps below, the output directory, `queries.tsv`
+    // and the emitters). The merged-group check follows once `part` below
+    // is known, before `create_dir_all`.
+    let plan_off_args = if cfg!(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    )) && args.join
+    {
+        let mut refusal: Fallible<()> = Ok(());
+        for p in &plans {
+            refusal = refuse_long_join_plan(p);
+            if refusal.is_err() {
+                break;
+            }
+        }
+        auto_off_on_refusal(args, refusal)?
+    } else {
+        None
+    };
+    let args: &RunArgs = match &plan_off_args {
+        Some(effective) => effective,
+        None => args,
+    };
+    if plan_off_args.is_some()
+        && let Some(text) = plain_diagonal_runs_refusal(args)
+    {
+        return Err(text.into());
+    }
 
     // Output gate: every file below is created only after the background
     // reference verification passes (no-op without `--index`).
@@ -4622,6 +6582,45 @@ fn run_batch(
             0
         };
 
+    // The merged-group length refusal, once
+    // the grouping (`part`) is known and before the output directory,
+    // emitters and `queries.tsv` below, whenever `join` is set. It uses
+    // the same grouping function and arguments
+    // (`plans[0].reference_bins`, `batch_jobs`, `index_ctx`, no deal) as
+    // `run_bins` will. The grouping is computed after the dumps above in
+    // this path's existing order, so this check follows those dumps (as in
+    // `run_core`); moving the scheduling ahead of them would restructure
+    // the batch path. The guards in `run_bins`/`run_join_group` remain as
+    // backstops.
+    let group_off_args = if cfg!(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    )) && args.join
+    {
+        auto_off_on_refusal(
+            args,
+            refuse_long_join_groups(
+                args,
+                &plans[0].reference_bins,
+                &part,
+                join_merge_eligible(args, &batch_jobs, index_ctx.is_some()),
+                false,
+            ),
+        )?
+    } else {
+        None
+    };
+    let args: &RunArgs = match &group_off_args {
+        Some(effective) => effective,
+        None => args,
+    };
+    if group_off_args.is_some()
+        && let Some(text) = plain_diagonal_runs_refusal(args)
+    {
+        return Err(text.into());
+    }
+
     // One emitter (+ `-D` history) per job, each starting empty. With
     // `--index` the emitters are gated (no file or directory is created until
     // the background verification passes on the first emit), so the top-level
@@ -4717,6 +6716,7 @@ fn run_batch(
     // multi-GPU attribution needs it separate from GPU-busy). Added to the
     // `--time` phase table after the join.
     let mut receiver_emit = Duration::ZERO;
+    let announced_blocks = std::sync::Mutex::new(std::collections::HashSet::new());
     let reports = std::thread::scope(|scope| -> Fallible<Vec<WorkerReport>> {
         let mut handles = Vec::new();
         // With `--index` the FASTA bytes are unreachable (the background
@@ -4728,6 +6728,7 @@ fn run_batch(
         };
         for (w, visits) in part.iter().enumerate() {
             let tx = tx.clone();
+            let announced_blocks = &announced_blocks;
             // Fresh shared borrows per iteration (as in `run`): the `move`
             // closure below then captures only `Copy` references, so every
             // worker can hold them for the whole scope.
@@ -4755,10 +6756,12 @@ fn run_batch(
                     prefetch,
                     pack_ahead,
                     None,
+                    announced_blocks,
                     per_worker,
                     device_seeds,
                     contract,
                     index_ref,
+                    None,
                     &tx,
                     started,
                 )
@@ -4935,6 +6938,7 @@ fn run_batch(
         lifecycle.seed_table_builds += r.lifecycle.seed_table_builds;
         lifecycle.index_loads += r.lifecycle.index_loads;
         lifecycle.engine_creations += r.lifecycle.engine_creations;
+        lifecycle.fallback_visits += r.lifecycle.fallback_visits;
         lifecycle.reference_uploads += r.lifecycle.reference_uploads;
         lifecycle.query_swaps += r.lifecycle.query_swaps;
         lifecycle.work_units_executed += r.lifecycle.work_units_executed;
@@ -5809,6 +7813,7 @@ mod tests {
             seed_table_builds: 7,
             index_loads: 0,
             engine_creations: 7,
+            fallback_visits: 0,
             reference_uploads: 7,
             query_swaps: 15,
             work_units_executed: 15,
@@ -6348,6 +8353,43 @@ mod tests {
         assert!(err.to_string().contains("--dump-manifest"), "{err}");
     }
 
+    /// Dealing sends a record to the last block starting at or
+    /// before its `ref_start` -- one at a block's first base is that block's,
+    /// not the previous one's -- and subtracts the block's offset, per chunk.
+    #[test]
+    fn merge_dealing_deals_records_at_block_first_bases() {
+        let seg = |ref_start: u32, query_start: u32| SegmentPair {
+            ref_start,
+            query_start,
+            len: 5,
+            score: 100,
+        };
+        let chunks = vec![
+            vec![
+                seg(0, 0),
+                seg(99, 1),
+                seg(100, 2),
+                seg(101, 3),
+                seg(250, 4),
+                seg(300, 5),
+                seg(301, 6),
+            ],
+            vec![seg(100, 7), seg(0, 8)],
+        ];
+        let got = deal_to_blocks(chunks, &[0, 100, 300]);
+        assert_eq!(
+            got,
+            vec![
+                vec![vec![seg(0, 0), seg(99, 1)], vec![seg(0, 8)]],
+                vec![vec![seg(0, 2), seg(1, 3), seg(150, 4)], vec![seg(0, 7)]],
+                vec![vec![seg(0, 5), seg(1, 6)], vec![]],
+            ]
+        );
+        // One block deals everything to itself, offset 0.
+        let got = deal_to_blocks(vec![vec![seg(3, 4)]], &[0]);
+        assert_eq!(got, vec![vec![vec![seg(3, 4)]]]);
+    }
+
     /// The emitter's replay buffers units by ordinal so a worker's completion order
     /// never changes what lands on disk: drives a hand-built `Emitter` (not
     /// `Emitter::new`, which would resolve `HSPZ_ANCHOR_CENSUS` from the
@@ -6586,6 +8628,3095 @@ mod tests {
                 ),
             }
         }
+    }
+
+    /// The tests that read the process's count of joined blocks take turns.
+    static COUNTS_BLOCKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Needs a device: the reference in windows of seed words gives the files and
+    /// the counts of the whole reference, block by block (where the seed lookup does a chunk
+    /// that ends at `--max-hits`, and the whole position table stays), in a group of four
+    /// blocks or two of two (where it goes), and with two workers that share the query.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn join_windows_give_the_files_of_the_whole_reference() {
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut bases = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b"ACGT"[(x >> 61) as usize & 3]
+                })
+                .collect()
+        };
+        // The reference and query of `join_group_matches_ungrouped_files`.
+        let reference: Vec<Vec<u8>> = (0..8).map(|_| bases(3_000)).collect();
+        let mut query = Vec::new();
+        for (record, of) in [
+            (0, 500..2_500),
+            (1, 900..2_900),
+            (2, 0..700),
+            (3, 2_300..3_000),
+            (4, 0..400),
+            (7, 2_500..3_000),
+        ] {
+            query.extend(bases(300));
+            query.extend_from_slice(&reference[record][of]);
+        }
+        query.extend(bases(300));
+
+        let root = std::env::temp_dir().join(format!("hspz-join-windows-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let fasta = |name: &str, records: &[Vec<u8>]| {
+            let text: String = records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| format!(">{name}{i}\n{}\n", String::from_utf8_lossy(r)))
+                .collect();
+            let path = root.join(format!("{name}.fa"));
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let (reference, query) = (fasta("ref", &reference), fasta("qry", &[query]));
+        let files = |max_hits: Option<u32>, join_merge: u64, workers: usize, windows: u32| {
+            let mut args = base_args();
+            args.reference = Some(reference.clone());
+            args.query = Some(query.clone());
+            args.output = root.join(format!(
+                "{}_{join_merge}_{workers}_{windows}",
+                max_hits.is_some()
+            ));
+            args.kegalign_bins = true;
+            args.seq_block_size = 5_000;
+            args.query_block_size = Some(1_000_000);
+            args.threads = 2;
+            args.join = true;
+            args.join_merge = join_merge;
+            args.join_deal_query = workers > 1;
+            args.gpus = workers;
+            args.join_windows = windows;
+            args.max_hits = max_hits.unwrap_or(args.max_hits);
+            let mut counts = run(&args, 0.0, Instant::now()).unwrap();
+            // How many hits of one match the join extends together depends on the layout.
+            counts.raw_hsps = 0;
+            let mut files = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(&args.output).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                files.insert(name, std::fs::read(&path).unwrap());
+            }
+            (files, counts)
+        };
+        let (_, refills) = crate::gpu::join::windows_used();
+        // `--max-hits`, the group's bases, the workers, and the windows of each.
+        for (max_hits, merge, workers, windows) in [
+            (Some(3_000), 0, 1, &[2, 3, 7][..]),
+            (None, 0, 1, &[3][..]),
+            (Some(3_000), 100_000, 1, &[2, 3, 7][..]),
+            (None, 13_000, 1, &[2, 5][..]),
+            (None, 100_000, 2, &[2][..]),
+        ] {
+            let want = files(max_hits, merge, workers, 0);
+            for &w in windows {
+                let got = files(max_hits, merge, workers, w);
+                let at = format!("{max_hits:?} {merge} {workers}: {w} windows");
+                assert!(got.0 == want.0, "{at}: other files");
+                assert_eq!(
+                    (got.1.seeds, got.1.seed_hits, got.1.hsps),
+                    (want.1.seeds, want.1.seed_hits, want.1.hsps),
+                    "{at}"
+                );
+            }
+        }
+        let (most, after) = crate::gpu::join::windows_used();
+        assert!(
+            most >= 5 && after > refills,
+            "{most} windows, {} refills",
+            after - refills
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The dealing refusal fires only when the planning
+    /// budget (the card's free memory) differs from the
+    /// without-dealing count's budget.
+    #[test]
+    fn join_deal_budget_refusal_matches_the_planning_budgets() {
+        // 2 workers, 1 GPU, 1 reference record (Bins): budgets halve.
+        assert_eq!(
+            join_deal_budget_refusal(true, 2, 1, 1, 1, 1000, false).as_deref(),
+            Some(
+                "--join-deal query with more workers than GPUs would plan other blocks here \
+                 (2 workers, 1 GPUs, 1 reference records): give at most 1 workers"
+            )
+        );
+        // Workers clamped to the number of devices (4 workers, 4 GPUs): budgets equal.
+        assert_eq!(
+            join_deal_budget_refusal(true, 4, 1, 4, 1, 1000, false),
+            None
+        );
+        // Same ceil(W/D) band: budgets equal though the counts differ.
+        assert_eq!(
+            join_deal_budget_refusal(true, 6, 5, 4, 5, 1000, false),
+            None
+        );
+        // No dealing, no refusal.
+        assert_eq!(
+            join_deal_budget_refusal(false, 2, 1, 1, 1, 1000, false),
+            None
+        );
+        // A plan loaded from a manifest is fixed, so a differing
+        // budget cannot replan it and does not refuse.
+        assert_eq!(join_deal_budget_refusal(true, 2, 1, 1, 1, 1000, true), None);
+    }
+
+    /// `Scores::limits` is checked at both ends, with
+    /// the boundary values still inside. Needs the join's features, which
+    /// gate `gpu::proof`.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    fn join_limits_overflow_is_none() {
+        let s = crate::gpu::proof::Scores {
+            um: 100,
+            uti: -31,
+            utv: -114,
+            um_at: 91,
+            utv_both: -123,
+            weak: 91,
+            strong: 100,
+            margin: 23,
+        };
+        assert_eq!(s.limits(i32::MAX, 2400), None);
+        assert_eq!(s.limits(910, i32::MIN), None);
+        assert_eq!(s.limits(i32::MAX - 22, 2400), None);
+        assert_eq!(
+            s.limits(i32::MAX - 23, i32::MIN + 23),
+            Some((-i32::MAX, i32::MIN))
+        );
+    }
+
+    /// Needs a device: reference `CAAAANa`, query
+    /// `AAAANa`, seed `1111`, no transitions, plus strand, threshold 3000 and
+    /// the ambiguous-N scores `n,-2147483648,1000`. Without the join the run
+    /// writes the one segment the exact walk's wrapped sum reaches; with the
+    /// join it is refused by name, because a score of `i32::MIN` is outside
+    /// the range in which that walk cannot wrap from below. Marked
+    /// `#[ignore = "needs a device"]` because it needs a device; run explicitly with
+    /// `--ignored`.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn join_refuses_score_outside_range_plain_writes_segment() {
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let root =
+            std::env::temp_dir().join(format!("hspz-join-range-score-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let reference = root.join("ref.fa");
+        let query = root.join("qry.fa");
+        std::fs::write(&reference, ">r\nCAAAANa\n").unwrap();
+        std::fs::write(&query, ">q\nAAAANa\n").unwrap();
+        let attempt = |name: &str, join: bool| -> Result<Vec<String>, String> {
+            let mut args = base_args();
+            args.reference = Some(reference.clone());
+            args.query = Some(query.clone());
+            let output = root.join(name);
+            args.output = output.clone();
+            args.seed = "1111".to_string();
+            args.notransition = true;
+            args.strand = "plus".to_string();
+            args.noentropy = true;
+            args.hspthresh = 3000;
+            args.ambiguous = "n,-2147483648,1000".to_string();
+            args.threads = 1;
+            if join {
+                args.join = true;
+            }
+            run(&args, 0.0, Instant::now()).map_err(|e| e.to_string())?;
+            let mut lines = Vec::new();
+            if output.exists() {
+                for entry in std::fs::read_dir(&output).unwrap() {
+                    let text = std::fs::read(entry.unwrap().path()).unwrap();
+                    for line in String::from_utf8_lossy(&text).lines() {
+                        if !line.is_empty() {
+                            lines.push(line.to_string());
+                        }
+                    }
+                }
+            }
+            lines.sort();
+            Ok(lines)
+        };
+        let plain = attempt("plain", false).unwrap();
+        assert_eq!(plain, vec!["r\t2\t7\tq\t1\t6\t+\t2147483012".to_string()]);
+        let err = attempt("joined", true).unwrap_err();
+        assert_eq!(
+            err,
+            "the lossless join is exact only while the exact walk's 32-bit sums cannot first wrap downward: the score -2147483648 is outside -1073741824..=1048576. Setting to try: a run without --join and its --join-... options (the same output, slower)"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Needs a device: reference records `CAAAAa` and
+    /// `CCCCCC`, query `AAAAaA`, seed `1111`, no transitions, plus strand,
+    /// threshold 3000 and X-drop 214748364, in merged blocks. Without the
+    /// join the run writes no segment; with the join and merging it is
+    /// refused by name, because the X-drop is outside the range in which the
+    /// exact walk cannot wrap from below. Marked `#[ignore = "needs a device"]` because it
+    /// needs a device; run explicitly with `--ignored`.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn join_refuses_xdrop_outside_range_plain_writes_none() {
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let root =
+            std::env::temp_dir().join(format!("hspz-join-range-xdrop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let reference = root.join("ref.fa");
+        let query = root.join("qry.fa");
+        std::fs::write(&reference, ">r0\nCAAAAa\n>r1\nCCCCCC\n").unwrap();
+        std::fs::write(&query, ">q\nAAAAaA\n").unwrap();
+        let attempt = |name: &str, join: bool| -> Result<Vec<String>, String> {
+            let mut args = base_args();
+            args.reference = Some(reference.clone());
+            args.query = Some(query.clone());
+            let output = root.join(name);
+            args.output = output.clone();
+            args.seed = "1111".to_string();
+            args.notransition = true;
+            args.strand = "plus".to_string();
+            args.noentropy = true;
+            args.kegalign_bins = true;
+            args.seq_block_size = 5;
+            args.query_block_size = Some(100);
+            args.xdrop = 214_748_364;
+            args.hspthresh = 3000;
+            args.threads = 1;
+            if join {
+                args.join = true;
+                args.join_merge = 100;
+            }
+            run(&args, 0.0, Instant::now()).map_err(|e| e.to_string())?;
+            let mut lines = Vec::new();
+            if output.exists() {
+                for entry in std::fs::read_dir(&output).unwrap() {
+                    let text = std::fs::read(entry.unwrap().path()).unwrap();
+                    for line in String::from_utf8_lossy(&text).lines() {
+                        if !line.is_empty() {
+                            lines.push(line.to_string());
+                        }
+                    }
+                }
+            }
+            lines.sort();
+            Ok(lines)
+        };
+        let plain = attempt("plain", false).unwrap();
+        assert!(plain.is_empty(), "{plain:?}");
+        let err = attempt("joined", true).unwrap_err();
+        assert_eq!(
+            err,
+            "the lossless join is exact only while the exact walk's 32-bit sums cannot first wrap downward: the X-drop 214748364 is outside 0..=1048576. Setting to try: a run without --join and its --join-... options (the same output, slower)"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A deterministic generator for the fixtures below (the tests
+    /// take no dependency for one): splitmix64 over `alphabet`.
+    fn random_bases(seed: u64, n: usize, alphabet: &[u8]) -> Vec<u8> {
+        let mut state = seed;
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                alphabet[(z % alphabet.len() as u64) as usize]
+            })
+            .collect()
+    }
+
+    fn fasta_text(records: &[(&str, Vec<u8>)]) -> String {
+        let mut out = String::new();
+        for (name, seq) in records {
+            out.push_str(&format!(">{name}\n{}\n", String::from_utf8_lossy(seq)));
+        }
+        out
+    }
+
+    fn scoring_text(rows: &[[i32; 4]]) -> String {
+        let mut out = String::from("  A C G T\n");
+        for (i, row) in rows.iter().enumerate() {
+            out.push(b"ACGT"[i] as char);
+            for s in row {
+                out.push_str(&format!(" {s}"));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// An output directory's files by name and bytes as
+    /// the emitter-order test builds its map: stronger than the sorted
+    /// lines of [`output_lines`], which flatten files, convert lossily,
+    /// drop empty lines and line endings, and discard membership.
+    fn output_files(output: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        if output.exists() {
+            for entry in std::fs::read_dir(output).unwrap() {
+                let entry = entry.unwrap();
+                files.insert(
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                );
+            }
+        }
+        files
+    }
+
+    fn output_lines(output: &std::path::Path) -> Vec<String> {
+        let mut lines = Vec::new();
+        if output.exists() {
+            for entry in std::fs::read_dir(output).unwrap() {
+                let text = std::fs::read(entry.unwrap().path()).unwrap();
+                for line in String::from_utf8_lossy(&text).lines() {
+                    if !line.is_empty() {
+                        lines.push(line.to_string());
+                    }
+                }
+            }
+        }
+        lines.sort();
+        lines
+    }
+
+    /// Needs a device: one record of 4,200 random
+    /// bases as reference and as query, all matches `2^20`, X-drop 910,
+    /// threshold -1,000,000,000, seed `111111111111`, no transitions, plus
+    /// strand, no entropy. Without the join the plain path writes many
+    /// segments; with the join it is refused by name, because the converted
+    /// threshold is below 0.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn join_refuses_negative_threshold_plain_writes_many() {
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let root =
+            std::env::temp_dir().join(format!("hspz-join-range-threshold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let seq = random_bases(2, 4_200, b"ACGT");
+        let reference = root.join("ref.fa");
+        let query = root.join("qry.fa");
+        std::fs::write(&reference, fasta_text(&[("r", seq.clone())])).unwrap();
+        std::fs::write(&query, fasta_text(&[("q", seq)])).unwrap();
+        let rows: Vec<[i32; 4]> = (0..4)
+            .map(|i| {
+                let mut row = [-1_000_000; 4];
+                row[i] = 1 << 20;
+                row
+            })
+            .collect();
+        let scoring = root.join("threshold.txt");
+        std::fs::write(&scoring, scoring_text(&rows)).unwrap();
+        let attempt = |name: &str, join: bool| -> Result<Vec<String>, String> {
+            let mut args = base_args();
+            args.reference = Some(reference.clone());
+            args.query = Some(query.clone());
+            let output = root.join(name);
+            args.output = output.clone();
+            args.seed = "111111111111".to_string();
+            args.notransition = true;
+            args.strand = "plus".to_string();
+            args.noentropy = true;
+            args.xdrop = 910;
+            args.hspthresh = -1_000_000_000;
+            args.scoring = Some(scoring.clone());
+            args.threads = 1;
+            if join {
+                args.join = true;
+            }
+            run(&args, 0.0, Instant::now()).map_err(|e| e.to_string())?;
+            Ok(output_lines(&output))
+        };
+        let plain = attempt("plain", false).unwrap();
+        assert!(plain.len() > 1, "{} lines: {plain:?}", plain.len());
+        let err = attempt("joined", true).unwrap_err();
+        assert_eq!(
+            err,
+            "the lossless join is exact only while the threshold is inside the range its proof covers (below 0 its table of diagonal runs can meet a wrapped total; above 2^30 is not covered): the threshold -1000000032 (given as -1000000000) is outside 0..=1073741824. Setting to try: a run without --join and its --join-... options (the same output, slower)"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Needs a device: the merged run's extension
+    /// passes 2^31 across the record separator. By default the merge is
+    /// refused by the decision and the joined run writes the plain lines;
+    /// with the merge forced (a test-only flag) it writes the line through
+    /// the separator, which proves the fixture bites. With
+    /// `join_windows = 2` asked for, the default run still equals the plain
+    /// files, because the effective copy switches the merge, the windows
+    /// and the query dealing off together. Query dealing
+    /// is asked for here too, with two workers on the one card — dealing
+    /// needs several workers, not several devices (workers share one card,
+    /// as `join_shares_match_one_worker` runs them) — and the default run
+    /// still equals the plain files, the dealing switched off with the rest.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn merged_join_runs_unmerged_by_default_and_bites_when_forced() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let root =
+            std::env::temp_dir().join(format!("hspz-join-range-merged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let s = random_bases(1, 2_048, b"AGT");
+        let mut core = vec![b'C'; 12];
+        core.extend_from_slice(&s);
+        let mut r0 = vec![b'A'];
+        r0.extend_from_slice(&core);
+        let mut q = core.clone();
+        q.push(b'A');
+        q.extend_from_slice(&[b'C'; 6]);
+        let reference = root.join("ref.fa");
+        let query = root.join("qry.fa");
+        std::fs::write(&reference, fasta_text(&[("r0", r0), ("r1", vec![b'C'; 6])])).unwrap();
+        std::fs::write(&query, fasta_text(&[("q", q)])).unwrap();
+        let rows: Vec<[i32; 4]> = (0..4)
+            .map(|i| {
+                let mut row = [-1_000_000; 4];
+                row[i] = if i == 1 { 1 } else { 1 << 20 };
+                row
+            })
+            .collect();
+        let scoring = root.join("merged.txt");
+        std::fs::write(&scoring, scoring_text(&rows)).unwrap();
+        let attempt = |name: &str,
+                       join: bool,
+                       forced: bool,
+                       windows: u32,
+                       deal_query: bool|
+         -> Result<Vec<String>, String> {
+            let mut args = base_args();
+            args.reference = Some(reference.clone());
+            args.query = Some(query.clone());
+            let output = root.join(name);
+            args.output = output.clone();
+            args.seed = "111111111111".to_string();
+            args.notransition = true;
+            args.strand = "plus".to_string();
+            args.noentropy = true;
+            args.kegalign_bins = true;
+            args.seq_block_size = 5;
+            args.query_block_size = Some(10_000);
+            args.xdrop = 104_857;
+            args.hspthresh = 3000;
+            args.scoring = Some(scoring.clone());
+            args.threads = 1;
+            if join {
+                args.join = true;
+                args.join_merge = 10_000;
+                args.join_windows = windows;
+                args.join_deal_query = deal_query;
+                if deal_query {
+                    // Two workers on the one card (`gpus = 2` workers,
+                    // `w % devices` on the single device).
+                    args.gpus = 2;
+                }
+            }
+            if forced {
+                FORCE_JOIN_MERGE.store(true, Relaxed);
+            }
+            let ran = run(&args, 0.0, Instant::now()).map_err(|e| e.to_string());
+            if forced {
+                FORCE_JOIN_MERGE.store(false, Relaxed);
+            }
+            ran?;
+            Ok(output_lines(&output))
+        };
+        let plain = attempt("plain", false, false, 0, false).unwrap();
+        assert!(
+            plain.contains(&"r0\t2\t2060\tq\t1\t2059\t+\t2146435084".to_string()),
+            "{plain:?}"
+        );
+        let before = crate::gpu::join::NOT_MERGED.load(Relaxed);
+        let joined = attempt("joined", true, false, 0, false).unwrap();
+        assert_eq!(joined, plain);
+        // in addition to the sorted lines, the files by
+        // name and bytes — strictly stronger, since the lines flatten
+        // files and drop endings and empty lines.
+        assert_eq!(
+            output_files(&root.join("joined")),
+            output_files(&root.join("plain"))
+        );
+        assert_eq!(crate::gpu::join::NOT_MERGED.load(Relaxed), before + 1);
+        // Direct evidence the windows were switched off:
+        // the refill counter is unchanged over the windows attempt.
+        let refills_before_windows = crate::gpu::join::windows_used().1;
+        let joined_windows = attempt("joined-windows", true, false, 2, false).unwrap();
+        assert_eq!(
+            crate::gpu::join::windows_used().1,
+            refills_before_windows,
+            "the windows attempt refilled a window: the windows were not switched off"
+        );
+        assert_eq!(joined_windows, plain);
+        assert_eq!(
+            output_files(&root.join("joined-windows")),
+            output_files(&root.join("plain")),
+            "with windows asked for, the effective copy switches them off"
+        );
+        assert_eq!(crate::gpu::join::NOT_MERGED.load(Relaxed), before + 2);
+        // Query dealing asked for (two workers on the one card) with the
+        // merge on: the default run equals the plain attempt by name and
+        // bytes, and the counter rises by one more for it.
+        let joined_dealt = attempt("joined-dealt", true, false, 0, true).unwrap();
+        assert_eq!(joined_dealt, plain);
+        assert_eq!(
+            output_files(&root.join("joined-dealt")),
+            output_files(&root.join("plain")),
+            "with query dealing asked for, the run falls back with the merge and gives the plain files (the dealing's own reset is pinned by the host test of the decision)"
+        );
+        assert_eq!(crate::gpu::join::NOT_MERGED.load(Relaxed), before + 3);
+        let forced = attempt("forced", true, true, 0, false).unwrap();
+        assert!(
+            forced.contains(&"r0\t2\t2068\tq\t1\t2067\t+\t2146435096".to_string()),
+            "{forced:?}"
+        );
+        assert_ne!(forced, plain);
+        assert_eq!(crate::gpu::join::NOT_MERGED.load(Relaxed), before + 3);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Needs a device: the default matrix times 100
+    /// on a 224,947-base identical run beside record boundaries. By default
+    /// the joined run writes the plain lines (the merge is refused by the
+    /// decision); with the merge forced it differs, for this seed of the
+    /// generator above (`run_seed`/`tail_seed` fixed here).
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn merged_join_runs_unmerged_by_default_and_bites_when_forced_on_wide_identical_run() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let root =
+            std::env::temp_dir().join(format!("hspz-join-range-wide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // Fixed seeds of `random_bases`: the wide run's last 224,947 bases,
+        // and the two tails. Not every seed bites when forced (101 did not);
+        // this pair does (the left walk's sum after the separator lands
+        // above the plain maximum inside the reference's tail).
+        let (run_seed, tail_seed) = (6u64, 1003u64);
+        let wide = random_bases(run_seed, 225_500, b"ACGT");
+        let run_seq: Vec<u8> = wide[225_500 - 224_947..].to_vec();
+        let r0 = random_bases(tail_seed, 3_000, b"ACGT");
+        let q0 = random_bases(tail_seed + 1, 3_001, b"ACGT");
+        let mut r1 = run_seq.clone();
+        r1.extend_from_slice(&[b'A'; 40]);
+        let mut q = q0;
+        q.extend_from_slice(&run_seq);
+        q.extend_from_slice(&[b'C'; 40]);
+        let reference = root.join("ref.fa");
+        let query = root.join("qry.fa");
+        std::fs::write(&reference, fasta_text(&[("r0", r0), ("r1", r1)])).unwrap();
+        std::fs::write(&query, fasta_text(&[("q", q)])).unwrap();
+        let scoring = root.join("wide.txt");
+        std::fs::write(
+            &scoring,
+            scoring_text(&[
+                [9100, -11400, -3100, -12300],
+                [-11400, 10000, -12500, -3100],
+                [-3100, -12500, 10000, -11400],
+                [-12300, -3100, -11400, 9100],
+            ]),
+        )
+        .unwrap();
+        let attempt = |name: &str, join: bool, forced: bool| -> Result<Vec<String>, String> {
+            let mut args = base_args();
+            args.reference = Some(reference.clone());
+            args.query = Some(query.clone());
+            let output = root.join(name);
+            args.output = output.clone();
+            args.notransition = true;
+            args.strand = "plus".to_string();
+            args.kegalign_bins = true;
+            args.seq_block_size = 5;
+            args.query_block_size = Some(300_000);
+            args.xdrop = 91_000;
+            args.hspthresh = 300_000;
+            args.scoring = Some(scoring.clone());
+            args.threads = 1;
+            if join {
+                args.join = true;
+                args.join_merge = 300_000;
+            }
+            if forced {
+                FORCE_JOIN_MERGE.store(true, Relaxed);
+            }
+            let ran = run(&args, 0.0, Instant::now()).map_err(|e| e.to_string());
+            if forced {
+                FORCE_JOIN_MERGE.store(false, Relaxed);
+            }
+            ran?;
+            Ok(output_lines(&output))
+        };
+        let plain = attempt("plain", false, false).unwrap();
+        let before = crate::gpu::join::NOT_MERGED.load(Relaxed);
+        let joined = attempt("joined", true, false).unwrap();
+        assert_eq!(joined, plain);
+        // in addition to the sorted lines, the files by
+        // name and bytes — strictly stronger, since the lines flatten
+        // files and drop endings and empty lines.
+        assert_eq!(
+            output_files(&root.join("joined")),
+            output_files(&root.join("plain"))
+        );
+        assert_eq!(crate::gpu::join::NOT_MERGED.load(Relaxed), before + 1);
+        let forced = attempt("forced", true, true).unwrap();
+        assert_ne!(forced, plain, "this seed does not bite when forced");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Needs a device: the minus-strand counterexample. A raw query `U`
+    /// is class `X` forward (an end in the `ends_by_byte` table) but becomes
+    /// `A` in the reverse complement the minus strand walks, so the scan
+    /// with that table gives a longest query stretch of 6 and the merge
+    /// stays on, crossing the reference record border. The scan with the
+    /// query byte table gives 4107. Inputs are written out below; settings are
+    /// seed `1111`, step 1, no transition, strand minus, no entropy,
+    /// kegalign bins, bin 5, query block 10000, X-drop 10, threshold 3000,
+    /// merge 10000.
+    ///
+    /// Five environment settings (`HSPZ_HOST_PARALLEL=0`,
+    /// `HSPZ_GATE_SIEVE=0`, `HSPZ_REF_BUCKETS=0`, `HSPZ_DIAGONAL_RUNS=0`,
+    /// `HSPZ_JOIN_PROOF=two`) are set for a `--nocapture` child re-run of
+    /// this test, as in the capture tests below: three of them are read
+    /// through a process-wide cache, so setting them in this process
+    /// after other tests have run would not reliably take effect.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    #[allow(clippy::type_complexity)]
+    fn minus_strand_runs_unmerged_by_default_and_bites_when_forced() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_capture_child("HSPZ_TEST_MINUS_STRAND_CAPTURE_CHILD") {
+            refuse_second_respawn("minus_strand_runs_unmerged_by_default_and_bites_when_forced");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "run::tests::minus_strand_runs_unmerged_by_default_and_bites_when_forced",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(
+                    "HSPZ_TEST_MINUS_STRAND_CAPTURE_CHILD",
+                    std::process::id().to_string(),
+                )
+                .env(RESPAWN_DEPTH, "1")
+                .env("HSPZ_HOST_PARALLEL", "0")
+                .env("HSPZ_GATE_SIEVE", "0")
+                .env("HSPZ_REF_BUCKETS", "0")
+                .env("HSPZ_DIAGONAL_RUNS", "0")
+                .env("HSPZ_JOIN_PROOF", "two")
+                .output()
+                .expect("spawn the minus-strand child");
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(
+                out.status.success(),
+                "minus-strand child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            // Positive evidence the (ignored) body actually ran: one test
+            // passed in the child, and the child's stderr holds exactly one
+            // not-merged line, whole, the refusal this fixture must print.
+            assert!(
+                stdout.contains("test result: ok. 1 passed; 0 failed"),
+                "minus-strand child did not run the test body\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            let not_merged_lines: Vec<&str> = stderr
+                .lines()
+                .filter(|line| line.starts_with("hspz lossless join: blocks not merged:"))
+                .collect();
+            assert_eq!(
+                not_merged_lines,
+                vec![
+                    "hspz lossless join: blocks not merged: an extension could pass 2^31 (largest score 1048576, longest stretch without a symbol that ends an extension: 4101 in the reference, 4107 in the query); the same output, slower, without the join's windows"
+                ],
+                "minus-strand child stderr:\n{stderr}"
+            );
+            // Surface the child's own evidence in this (parent) output.
+            eprintln!(
+                "minus-strand child evidence: {} | {}",
+                stdout
+                    .lines()
+                    .find(|line| line.contains("test result:"))
+                    .unwrap_or_default(),
+                not_merged_lines[0]
+            );
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "hspz-join-range-minus-strand-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut r0 = b"GCCCC".to_vec();
+        r0.extend_from_slice(&b"GA".repeat(2048));
+        let r1 = b"TGGGGG".to_vec();
+        let mut q = b"TTTTTA".to_vec();
+        q.extend_from_slice(&vec![b'U'; 4097]);
+        q.extend_from_slice(b"GGGGttttt");
+        let reference = root.join("minus-strand_r.fa");
+        let query = root.join("minus-strand_q.fa");
+        std::fs::write(&reference, fasta_text(&[("r0", r0), ("r1", r1)])).unwrap();
+        std::fs::write(&query, fasta_text(&[("q", q)])).unwrap();
+        let scoring = root.join("minus-strand.txt");
+        std::fs::write(
+            &scoring,
+            scoring_text(&[
+                [1048576, -1000, 0, -1000],
+                [-1000, 1, -1000, -1000],
+                [0, -1000, 1, -1000],
+                [-1000, -1000, -1000, 1],
+            ]),
+        )
+        .unwrap();
+        let attempt = |name: &str,
+                       join: bool,
+                       forced: bool|
+         -> Result<
+            (std::collections::BTreeMap<String, Vec<u8>>, Vec<String>),
+            String,
+        > {
+            let mut args = base_args();
+            args.reference = Some(reference.clone());
+            args.query = Some(query.clone());
+            let output = root.join(name);
+            args.output = output.clone();
+            args.seed = "1111".to_string();
+            args.step = 1;
+            args.notransition = true;
+            args.strand = "minus".to_string();
+            args.noentropy = true;
+            args.kegalign_bins = true;
+            args.seq_block_size = 5;
+            args.query_block_size = Some(10_000);
+            args.xdrop = 10;
+            args.hspthresh = 3000;
+            args.scoring = Some(scoring.clone());
+            args.gpus = 1;
+            args.threads = 1;
+            if join {
+                args.join = true;
+                args.join_merge = 10_000;
+            }
+            if forced {
+                FORCE_JOIN_MERGE.store(true, Relaxed);
+            }
+            let ran = run(&args, 0.0, Instant::now()).map_err(|e| e.to_string());
+            if forced {
+                FORCE_JOIN_MERGE.store(false, Relaxed);
+            }
+            ran?;
+            let files = output_files(&output);
+            let mut lines = Vec::new();
+            for bytes in files.values() {
+                for line in String::from_utf8_lossy(bytes).lines() {
+                    if !line.is_empty() {
+                        lines.push(line.to_string());
+                    }
+                }
+            }
+            lines.sort();
+            Ok((files, lines))
+        };
+        let (plain_files, plain) = attempt("plain", false, false).unwrap();
+        assert_eq!(
+            plain,
+            vec!["r0\t2\t4099\tq\t6\t4103\t-\t2146435076".to_string()]
+        );
+        // Pinned completely: exactly one output file, its
+        // bytes exactly the one line above and one newline.
+        assert_eq!(plain_files.len(), 1, "plain files: {plain_files:?}");
+        assert_eq!(
+            plain_files.values().next().unwrap(),
+            b"r0\t2\t4099\tq\t6\t4103\t-\t2146435076\n",
+            "plain file bytes: {plain_files:?}"
+        );
+        let before = crate::gpu::join::NOT_MERGED.load(Relaxed);
+        let (joined_files, joined) = attempt("joined", true, false).unwrap();
+        assert_eq!(joined, plain);
+        assert_eq!(
+            joined_files, plain_files,
+            "the joined files, by name and bytes"
+        );
+        assert_eq!(crate::gpu::join::NOT_MERGED.load(Relaxed), before + 1);
+        let (_forced_files, forced) = attempt("forced", true, true).unwrap();
+        assert!(
+            forced.contains(&"r0\t2\t4103\tq\t6\t4107\t-\t2147483553".to_string()),
+            "{forced:?}"
+        );
+        assert_ne!(forced, plain);
+        assert_eq!(crate::gpu::join::NOT_MERGED.load(Relaxed), before + 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The early range check fires before any
+    /// input is read, so a missing reference is not the error reported.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    fn join_range_error_precedes_a_missing_reference() {
+        let mut args = base_args();
+        args.reference = Some("/nonexistent/hspz-no-ref.fa".into());
+        args.query = Some("/nonexistent/hspz-no-qry.fa".into());
+        args.join = true;
+        args.xdrop = (1 << 20) + 1;
+        let err = run(&args, 0.0, Instant::now()).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "the lossless join is exact only while the exact walk's 32-bit sums cannot first wrap downward: the X-drop 1048577 is outside 0..=1048576. Setting to try: a run without --join and its --join-... options (the same output, slower)"
+        );
+    }
+
+    /// The same through the query-list path (`run_batch`).
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    fn join_range_error_precedes_a_missing_reference_in_batch() {
+        let root =
+            std::env::temp_dir().join(format!("hspz-join-range-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let list = root.join("list.txt");
+        std::fs::write(&list, "q.fa\n").unwrap();
+        let mut args = base_args();
+        args.reference = Some("/nonexistent/hspz-no-ref.fa".into());
+        args.query = None;
+        args.query_list = Some(list);
+        args.join = true;
+        args.xdrop = (1 << 20) + 1;
+        let err = run(&args, 0.0, Instant::now()).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "the lossless join is exact only while the exact walk's 32-bit sums cannot first wrap downward: the X-drop 1048577 is outside 0..=1048576. Setting to try: a run without --join and its --join-... options (the same output, slower)"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Host test of `unmerged_join_args`, no
+    /// device. With the minus-strand fixture's matrix at X-drop 10, a two-record
+    /// reference and a query whose longest stretch (4107 = 6 + 4097 + 4: the `U` run with its neighbours)
+    /// times the largest score (1048576) past `i32::MAX`, and args asking
+    /// for the merge, two windows and query dealing: the result is
+    /// `Some(effective)` with the merge, windows and dealing off and the
+    /// join on; `join.merge_scan` is recorded exactly once; `NOT_MERGED`
+    /// rises by one. With short inputs the length shortcut decides:
+    /// `None`, the phase once, the counter unchanged. With `join_merge`
+    /// 0 (not eligible): `None`, no phase. `RunArgs` is not `PartialEq`,
+    /// so the fields that matter are compared (the three switched off,
+    /// `join`, and representative unchanged fields), under the lock the
+    /// device tests take for the counter.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    fn unmerged_join_args_host_decision_phases_and_counter() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        // The minus-strand fixture's matrix: the default matrix with the minus-strand ACGT
+        // block written over its own (as in `gpu::proof`'s minus-strand tests).
+        let mut sub_mat = scoring::build_sub_mat("", 10, None).unwrap();
+        let rows = [
+            [1048576, -1000, 0, -1000],
+            [-1000, 1, -1000, -1000],
+            [0, -1000, 1, -1000],
+            [-1000, -1000, -1000, 1],
+        ];
+        for (i, row) in rows.iter().enumerate() {
+            for (j, s) in row.iter().enumerate() {
+                sub_mat[i * crate::sequence::NUC + j] = *s;
+            }
+        }
+        let asking = || {
+            let mut args = base_args();
+            args.join = true;
+            args.join_merge = 10_000;
+            args.join_windows = 2;
+            args.join_deal_query = true;
+            args.xdrop = 10;
+            args
+        };
+        // The minus-strand records: reference stretches 4101, query stretch 4107.
+        let mut r0 = b"GCCCC".to_vec();
+        r0.extend_from_slice(&b"GA".repeat(2048));
+        let reference = [r0, b"TGGGGG".to_vec()];
+        let mut query_rec = b"TTTTTA".to_vec();
+        query_rec.extend_from_slice(&vec![b'U'; 4097]);
+        query_rec.extend_from_slice(b"GGGGttttt");
+        let query = [query_rec];
+
+        let args = asking();
+        let before = crate::gpu::join::NOT_MERGED.load(Relaxed);
+        let mut phases = Phases::new();
+        let effective = unmerged_join_args(
+            &args,
+            &sub_mat,
+            || reference.iter().map(|s| s.as_slice()),
+            || query.iter().map(|s| s.as_slice()),
+            &mut phases,
+        )
+        .expect("the minus-strand inputs must decide against the merge");
+        assert_eq!(effective.join_merge, 0);
+        assert_eq!(effective.join_windows, 0);
+        assert!(!effective.join_deal_query);
+        assert!(effective.blocks_not_merged);
+        assert!(effective.join);
+        // Representative unchanged fields (`RunArgs` is not `PartialEq`).
+        assert_eq!(effective.xdrop, args.xdrop);
+        assert_eq!(effective.threads, args.threads);
+        assert_eq!(effective.reference, args.reference);
+        assert_eq!(effective.query, args.query);
+        assert_eq!(effective.output, args.output);
+        assert_eq!(phases.calls("join.merge_scan"), 1);
+        assert_eq!(crate::gpu::join::NOT_MERGED.load(Relaxed), before + 1);
+
+        // Short inputs: the length shortcut decides, no scan, no counter.
+        let short_reference = [b"ACGTACGT".to_vec()];
+        let short_query = [b"ACGT".to_vec()];
+        let before = crate::gpu::join::NOT_MERGED.load(Relaxed);
+        let mut phases = Phases::new();
+        let decided = unmerged_join_args(
+            &args,
+            &sub_mat,
+            || short_reference.iter().map(|s| s.as_slice()),
+            || short_query.iter().map(|s| s.as_slice()),
+            &mut phases,
+        );
+        assert!(decided.is_none(), "short inputs merge as asked");
+        assert_eq!(phases.calls("join.merge_scan"), 1);
+        assert_eq!(crate::gpu::join::NOT_MERGED.load(Relaxed), before);
+
+        // The path every genome run takes: the totals
+        // are above the bound, so the length test does not decide and
+        // the scan runs; the stretches (2000 on each side, between the
+        // `N`) are below it, so the merge stays on: `None`, the phase
+        // once, the counter unchanged. 4001 x 2^20 > i32::MAX and
+        // 2000 x 2^20 <= i32::MAX.
+        let mut long_record = vec![b'A'; 2000];
+        long_record.push(b'N');
+        long_record.extend_from_slice(&[b'A'; 2000]);
+        let long_reference = [long_record.clone()];
+        let long_query = [long_record];
+        assert!(!crate::gpu::proof::merge_cannot_wrap(1 << 20, 4001, 4001));
+        assert!(crate::gpu::proof::merge_cannot_wrap(1 << 20, 2000, 2000));
+        let before = crate::gpu::join::NOT_MERGED.load(Relaxed);
+        let mut phases = Phases::new();
+        let decided = unmerged_join_args(
+            &args,
+            &sub_mat,
+            || long_reference.iter().map(|s| s.as_slice()),
+            || long_query.iter().map(|s| s.as_slice()),
+            &mut phases,
+        );
+        assert!(
+            decided.is_none(),
+            "stretches below the bound keep the merge"
+        );
+        assert_eq!(phases.calls("join.merge_scan"), 1);
+        assert_eq!(crate::gpu::join::NOT_MERGED.load(Relaxed), before);
+        // The same records without the `N`: one stretch of 4000, above
+        // the bound, and the merge is refused; so the case above was
+        // decided by the scan and not by the lengths.
+        let unbroken = [vec![b'A'; 4001]];
+        let mut phases = Phases::new();
+        let refused = unmerged_join_args(
+            &args,
+            &sub_mat,
+            || unbroken.iter().map(|s| s.as_slice()),
+            || unbroken.iter().map(|s| s.as_slice()),
+            &mut phases,
+        );
+        assert!(refused.is_some(), "one stretch of 4001 is above the bound");
+        assert_eq!(crate::gpu::join::NOT_MERGED.load(Relaxed), before + 1);
+        // The cases below compare with the counter as it is now.
+        let before = crate::gpu::join::NOT_MERGED.load(Relaxed);
+
+        // Not eligible (`join_merge` 0): no decision, no phase, no counter.
+        let mut ineligible = asking();
+        ineligible.join_merge = 0;
+        let mut phases = Phases::new();
+        let decided = unmerged_join_args(
+            &ineligible,
+            &sub_mat,
+            || reference.iter().map(|s| s.as_slice()),
+            || query.iter().map(|s| s.as_slice()),
+            &mut phases,
+        );
+        assert!(decided.is_none());
+        assert_eq!(phases.calls("join.merge_scan"), 0);
+        assert_eq!(crate::gpu::join::NOT_MERGED.load(Relaxed), before);
+    }
+
+    /// The not-merged line, whole, in both forms: without query dealing it
+    /// names the windows only; with query dealing asked for it also says
+    /// the query is not dealt and the usual scheduling is used.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    fn merge_fallback_line_with_query_dealing_names_the_usual_scheduling() {
+        assert_eq!(
+            merge_fallback_line(1048576, 4101, 4107, false),
+            "hspz lossless join: blocks not merged: an extension could pass 2^31 (largest score 1048576, longest stretch without a symbol that ends an extension: 4101 in the reference, 4107 in the query); the same output, slower, without the join's windows"
+        );
+        assert_eq!(
+            merge_fallback_line(1048576, 4101, 4107, true),
+            "hspz lossless join: blocks not merged: an extension could pass 2^31 (largest score 1048576, longest stretch without a symbol that ends an extension: 4101 in the reference, 4107 in the query); the same output, slower, without the join's windows and without dealing the query (the usual scheduling is used)"
+        );
+    }
+
+    /// The class-scores bound over presence combinations: passing at the
+    /// strictest presence on both sides together does not imply a bound at
+    /// every combination (the spread matrix below passes with both sides
+    /// present and fails with neither), and the automatic check refuses
+    /// exactly the combinations with no bound.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    fn automatic_class_scores_presence_combinations() {
+        use crate::gpu::proof::classes;
+        use crate::sequence::{A_NT, C_NT, E_NT, NUC, X_NT};
+        let default = scoring::build_sub_mat("", 910, None).unwrap();
+        assert_eq!(auto_join_classes_refusal(&default), None);
+        for (ref_x, qry_x) in [
+            (0, 0),
+            (1, 0),
+            (0, 1),
+            (1, 1),
+            (2, 3),
+            (17, 9),
+            (100, 100),
+            (u32::MAX, u32::MAX),
+        ] {
+            assert!(classes(&default, ref_x, qry_x).is_ok(), "{ref_x} {qry_x}");
+        }
+        let mut positive = default.clone();
+        positive[usize::from(X_NT) * NUC + usize::from(C_NT)] = 95;
+        assert!(classes(&positive, 1, 1).is_err());
+        assert!(classes(&positive, 0, 0).is_ok());
+        assert!(auto_join_classes_refusal(&positive).is_some());
+
+        let mut spread = default.clone();
+        for r in A_NT..=E_NT {
+            for q in A_NT..=E_NT {
+                spread[usize::from(r) * NUC + usize::from(q)] = if r == X_NT || q == X_NT {
+                    0
+                } else if r <= 3 && q <= 3 && r == q {
+                    100
+                } else {
+                    -2_000_000
+                };
+            }
+        }
+        let text = "the lossless join has no bound for class scores of match 100 to 100, \
+                    transition -2000000, transversion -2000000";
+        assert!(
+            classes(&spread, u32::MAX, u32::MAX).is_ok(),
+            "both sides present at the strictest presence passes"
+        );
+        assert_eq!(classes(&spread, 0, 0).unwrap_err(), text);
+        assert_eq!(auto_join_classes_refusal(&spread), Some(text.to_string()));
+    }
+
+    /// A threshold below 0 at the early check: a program-chosen join
+    /// switches off with the range refusal as its reason, an explicit
+    /// `--join` errors with the range refusal and its setting suffix, and a
+    /// run with the join off passes through with nothing.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    fn early_auto_join_off_switches_off_on_a_range_refusal() {
+        let sub_mat = scoring::build_sub_mat("", 910, None).unwrap();
+        let range = crate::gpu::proof::in_range_thresholds(
+            &sub_mat,
+            true,
+            true,
+            910,
+            crate::gpu::keep_threshold(-5),
+            -5,
+        )
+        .unwrap_err();
+        let mut auto = base_args();
+        auto.join = true;
+        auto.join_auto = true;
+        auto.hspthresh = -5;
+        let effective = early_auto_join_off(&auto, &sub_mat)
+            .unwrap()
+            .expect("effective arguments");
+        assert!(!effective.join && !effective.join_auto);
+        assert_eq!(effective.join_auto_off, Some(range.clone()));
+        let mut strict = base_args();
+        strict.join = true;
+        strict.hspthresh = -5;
+        let err = early_auto_join_off(&strict, &sub_mat)
+            .err()
+            .expect("an error")
+            .to_string();
+        assert!(err.ends_with(join_advice_suffix()), "{err}");
+        assert_eq!(err, join_range_error(range));
+        let mut off = base_args();
+        off.hspthresh = -5;
+        assert!(early_auto_join_off(&off, &sub_mat).unwrap().is_none());
+    }
+
+    /// An explicit `--join` at a threshold below 0 returns the range
+    /// refusal, not a bad join environment value: the range refusal comes
+    /// before the environment check. The bad value is in the child's
+    /// environment, as in `gpu::join::tests::check_join_env_refuses_a_bad_runs_value`.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    fn early_auto_join_off_explicit_join_refuses_range_before_bad_env() {
+        let marker = "HSPZ_TEST_EARLY_AUTO_JOIN_ENV_EXPLICIT_CHILD";
+        if std::env::var(marker).is_ok() {
+            let sub_mat = scoring::build_sub_mat("", 910, None).unwrap();
+            let range = crate::gpu::proof::in_range_thresholds(
+                &sub_mat,
+                true,
+                true,
+                910,
+                crate::gpu::keep_threshold(-5),
+                -5,
+            )
+            .unwrap_err();
+            let mut strict = base_args();
+            strict.join = true;
+            strict.hspthresh = -5;
+            let err = early_auto_join_off(&strict, &sub_mat)
+                .err()
+                .expect("an error")
+                .to_string();
+            assert_eq!(err, join_range_error(range));
+            assert!(!err.contains("HSPZ_JOIN_RUNS"), "{err}");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "run::tests::early_auto_join_off_explicit_join_refuses_range_before_bad_env",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(marker, "1")
+            .env("HSPZ_JOIN_RUNS", "bogus")
+            .env_remove("HSPZ_JOIN_GATHERED")
+            .env_remove("HSPZ_JOIN_PROOF")
+            .env_remove("HSPZ_JOIN_SLICE")
+            .env_remove("HSPZ_JOIN_ROOM")
+            .env_remove("HSPZ_JOIN_ENTRIES")
+            .env_remove("HSPZ_JOIN_WINDOW_WORDS")
+            .env_remove("HSPZ_JOIN_TABLES_FREE")
+            .output()
+            .expect("spawn the explicit range refusal child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed"),
+            "explicit range refusal child failed\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A program-chosen join at a threshold below 0 switches off (effective
+    /// arguments, reason the range text) and returns no error, without the
+    /// environment check: the bad value in the child's environment passes
+    /// unnoticed. The child pattern is the explicit case's.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    fn early_auto_join_off_auto_join_switches_off_without_bad_env() {
+        let marker = "HSPZ_TEST_EARLY_AUTO_JOIN_ENV_AUTO_CHILD";
+        if std::env::var(marker).is_ok() {
+            let sub_mat = scoring::build_sub_mat("", 910, None).unwrap();
+            let range = crate::gpu::proof::in_range_thresholds(
+                &sub_mat,
+                true,
+                true,
+                910,
+                crate::gpu::keep_threshold(-5),
+                -5,
+            )
+            .unwrap_err();
+            let mut auto = base_args();
+            auto.join = true;
+            auto.join_auto = true;
+            auto.hspthresh = -5;
+            let effective = early_auto_join_off(&auto, &sub_mat)
+                .unwrap()
+                .expect("effective arguments");
+            assert!(!effective.join && !effective.join_auto);
+            assert_eq!(effective.join_auto_off, Some(range));
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "run::tests::early_auto_join_off_auto_join_switches_off_without_bad_env",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(marker, "1")
+            .env("HSPZ_JOIN_RUNS", "bogus")
+            .env_remove("HSPZ_JOIN_GATHERED")
+            .env_remove("HSPZ_JOIN_PROOF")
+            .env_remove("HSPZ_JOIN_SLICE")
+            .env_remove("HSPZ_JOIN_ROOM")
+            .env_remove("HSPZ_JOIN_ENTRIES")
+            .env_remove("HSPZ_JOIN_WINDOW_WORDS")
+            .env_remove("HSPZ_JOIN_TABLES_FREE")
+            .output()
+            .expect("spawn the automatic switch-off child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed"),
+            "automatic switch-off child failed\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A length refusal switches a program-chosen join off (effective
+    /// arguments), passes through as an error for an explicit `--join`, and
+    /// no refusal gives no effective arguments.
+    #[test]
+    fn auto_off_on_refusal_switches_off_only_for_a_program_chosen_join() {
+        let mut auto = base_args();
+        auto.join = true;
+        auto.join_auto = true;
+        assert!(auto_off_on_refusal(&auto, Ok(())).unwrap().is_none());
+        let effective = auto_off_on_refusal(&auto, Err("a refusal".into()))
+            .unwrap()
+            .expect("effective arguments");
+        assert!(!effective.join && !effective.join_auto);
+        assert_eq!(effective.join_auto_off, Some("a refusal".to_string()));
+        let mut strict = base_args();
+        strict.join = true;
+        assert!(auto_off_on_refusal(&strict, Ok(())).unwrap().is_none());
+        assert_eq!(
+            auto_off_on_refusal(&strict, Err("a refusal".into()))
+                .err()
+                .expect("an error")
+                .to_string(),
+            "a refusal"
+        );
+    }
+
+    /// Every `context_query` error on a program-chosen join gains the
+    /// `--no-join` setting once; an explicit request keeps its texts, with
+    /// its setting after a range refusal only.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    fn with_join_advice_gains_the_no_join_setting_for_every_auto_error() {
+        let range =
+            "the lossless join is exact only while the threshold -5 is outside 0..=1073741824";
+        let class = "the lossless join has no bound for class scores of match 100 to 100";
+        let other = "device allocation failed";
+        for text in [range, class, other] {
+            assert_eq!(
+                with_join_advice(text.into(), true).to_string(),
+                format!("{text}{}", auto_join_suffix()),
+                "{text}"
+            );
+        }
+        let suffixed = format!("{other}{}", auto_join_suffix());
+        assert_eq!(
+            with_join_advice(suffixed.clone().into(), true).to_string(),
+            suffixed
+        );
+        assert_eq!(
+            with_join_advice(range.into(), false).to_string(),
+            format!("{range}{}", join_advice_suffix())
+        );
+        assert_eq!(with_join_advice(class.into(), false).to_string(), class);
+        assert_eq!(with_join_advice(other.into(), false).to_string(), other);
+        let strict_suffixed = format!("{range}{}", join_advice_suffix());
+        assert_eq!(
+            with_join_advice(strict_suffixed.clone().into(), false).to_string(),
+            strict_suffixed
+        );
+    }
+
+    /// A late join error on a program-chosen join gains the `--no-join`
+    /// setting once, at the end; an explicit request's error passes
+    /// through unchanged, whatever its text.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    fn late_join_error_names_no_join_only_for_a_program_chosen_join() {
+        let fits = "the join's table of one query chunk (1234 positions) does not fit \
+                    the device (1.5 GiB free)";
+        let failed = "device allocation failed";
+        let suffixed = format!("{failed}{}", auto_join_suffix());
+        for text in [fits, failed] {
+            let out = late_join_error(text.into(), true).to_string();
+            assert_eq!(
+                out.matches(auto_join_suffix()).count(),
+                1,
+                "the setting appears once: {out}"
+            );
+            assert_eq!(out, format!("{text}{}", auto_join_suffix()), "{text}");
+        }
+        let out = late_join_error(suffixed.clone().into(), true).to_string();
+        assert_eq!(out, suffixed);
+        assert_eq!(out.matches(auto_join_suffix()).count(), 1, "{out}");
+        let range =
+            "the lossless join is exact only while the threshold -5 is outside 0..=1073741824";
+        for text in [fits, failed, suffixed.as_str(), range] {
+            assert_eq!(late_join_error(text.into(), false).to_string(), text);
+        }
+    }
+
+    /// The plain path's refusal at the
+    /// single-query site, whole, with `HSPZ_DIAGONAL_RUNS=check` (read
+    /// once per process, so the run is a child of this test executable).
+    /// No device: the refusal precedes any device work and any input
+    /// read. The child asserts the whole error string and that no output
+    /// directory was written; the parent requires `1 passed`.
+    #[test]
+    fn plain_diagonal_runs_check_refusal_single_query() {
+        if !is_capture_child("HSPZ_TEST_DIAG_CHECK_SINGLE_CHILD") {
+            refuse_second_respawn("plain_diagonal_runs_check_refusal_single_query");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "run::tests::plain_diagonal_runs_check_refusal_single_query",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(
+                    "HSPZ_TEST_DIAG_CHECK_SINGLE_CHILD",
+                    std::process::id().to_string(),
+                )
+                .env(RESPAWN_DEPTH, "1")
+                .env("HSPZ_DIAGONAL_RUNS", "check")
+                .output()
+                .expect("spawn the single-query refusal child");
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(
+                out.status.success(),
+                "single-query refusal child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains("test result: ok. 1 passed; 0 failed"),
+                "single-query refusal child did not run the test body\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("hspz-diag-check-single-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let output = root.join("out");
+        let mut args = base_args();
+        args.reference = Some("/nonexistent/hspz-no-ref.fa".into());
+        args.query = Some("/nonexistent/hspz-no-qry.fa".into());
+        args.output = output.clone();
+        args.join = false;
+        args.hspthresh = -1_000_000_000;
+        let err = run(&args, 0.0, Instant::now()).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "the table of diagonal runs was asked for with a threshold of -1000000000: its output is guaranteed to be the plain one only with a threshold of 0 or more, and this is checked before the engine decides, chunk by chunk, whether to use the table. Setting to try: HSPZ_DIAGONAL_RUNS=0"
+        );
+        assert!(
+            !output.exists(),
+            "no output directory was written: {output:?}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The plain path's refusal at the
+    /// query-list site, whole, with `HSPZ_DIAGONAL_RUNS=check` (read once
+    /// per process, so the run is a child of this test executable). No
+    /// device: the refusal precedes any device work and any input read
+    /// beyond the list file. The child asserts the whole error string
+    /// and that no output directory was written; the parent requires
+    /// `1 passed`.
+    #[test]
+    fn plain_diagonal_runs_check_refusal_query_list() {
+        if !is_capture_child("HSPZ_TEST_DIAG_CHECK_LIST_CHILD") {
+            refuse_second_respawn("plain_diagonal_runs_check_refusal_query_list");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "run::tests::plain_diagonal_runs_check_refusal_query_list",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(
+                    "HSPZ_TEST_DIAG_CHECK_LIST_CHILD",
+                    std::process::id().to_string(),
+                )
+                .env(RESPAWN_DEPTH, "1")
+                .env("HSPZ_DIAGONAL_RUNS", "check")
+                .output()
+                .expect("spawn the query-list refusal child");
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(
+                out.status.success(),
+                "query-list refusal child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains("test result: ok. 1 passed; 0 failed"),
+                "query-list refusal child did not run the test body\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("hspz-diag-check-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let list = root.join("list.txt");
+        std::fs::write(&list, "q.fa\n").unwrap();
+        let output = root.join("out");
+        let mut args = base_args();
+        args.reference = Some("/nonexistent/hspz-no-ref.fa".into());
+        args.query = None;
+        args.query_list = Some(list);
+        args.output = output.clone();
+        args.join = false;
+        args.hspthresh = -1_000_000_000;
+        let err = run(&args, 0.0, Instant::now()).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "the table of diagonal runs was asked for with a threshold of -1000000000: its output is guaranteed to be the plain one only with a threshold of 0 or more, and this is checked before the engine decides, chunk by chunk, whether to use the table. Setting to try: HSPZ_DIAGONAL_RUNS=0"
+        );
+        assert!(
+            !output.exists(),
+            "no output directory was written: {output:?}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The plain diagonal-runs refusal, as a pure decision: refused with
+    /// the table asked for and a threshold below zero, and not refused
+    /// with `--dump-raw` or with `--hit-stats`, where the engine does not
+    /// use the table.
+    #[test]
+    fn plain_diagonal_runs_refusal_only_where_the_table_is_used() {
+        assert!(plain_diagonal_runs_refused(true, -1, false, false));
+        assert!(!plain_diagonal_runs_refused(true, -1, true, false));
+        assert!(!plain_diagonal_runs_refused(true, -1, false, true));
+        assert!(!plain_diagonal_runs_refused(true, 0, false, false));
+        assert!(!plain_diagonal_runs_refused(false, -1, false, false));
+    }
+
+    /// The packed bound at both sides —
+    /// the smaller of the plane bound (`u32::MAX - 160`) and the grid-stride
+    /// entry bound (`u32::MAX - 1024*1024 + 1`).
+    #[test]
+    fn join_packed_bound_holds_at_both_sides() {
+        assert_eq!(
+            JOIN_PLANE_MAX,
+            (u64::from(u32::MAX) - 160).min(u64::from(u32::MAX) - 1_048_576 + 1)
+        );
+        assert_eq!(JOIN_PLANE_MAX, 4_293_918_720);
+        assert!(!join_packed_too_long(JOIN_PLANE_MAX));
+        assert!(join_packed_too_long(JOIN_PLANE_MAX + 1));
+        assert!(refuse_long_join_plane("a reference block", JOIN_PLANE_MAX as usize).is_ok());
+        let err = refuse_long_join_plane("a reference block", (JOIN_PLANE_MAX + 1) as usize)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "--join cannot take a reference block of {} bases: its 32-bit packed positions overflow past {JOIN_PLANE_MAX} bases",
+                JOIN_PLANE_MAX + 1
+            )
+        );
+    }
+
+    /// The plan-block helper
+    /// refuses a block one base past the bound and passes one at the bound.
+    /// One record per bin, so a bin's packed length is its `total_bp`.
+    #[test]
+    fn join_plan_length_refusal() {
+        let plan_with = |reference_bp: u64, query_bp: u64| plan::Plan {
+            reference_bins: vec![Bin {
+                id: 0,
+                record_ids: vec![0],
+                total_bp: reference_bp,
+            }],
+            query_bins: vec![Bin {
+                id: 0,
+                record_ids: vec![0],
+                total_bp: query_bp,
+            }],
+            units: Vec::new(),
+        };
+        let at = plan_with(JOIN_PLANE_MAX, JOIN_PLANE_MAX);
+        assert!(refuse_long_join_plan(&at).is_ok());
+
+        let reference_over = plan_with(JOIN_PLANE_MAX + 1, 0);
+        let err = refuse_long_join_plan(&reference_over)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "--join cannot take a reference block of {} bases: its 32-bit packed positions overflow past {JOIN_PLANE_MAX} bases",
+                JOIN_PLANE_MAX + 1
+            )
+        );
+
+        let query_over = plan_with(0, JOIN_PLANE_MAX + 1);
+        assert!(refuse_long_join_plan(&query_over).is_err());
+    }
+
+    /// The merged-group helper refuses a
+    /// group past [`JOIN_PLANE_MAX`] only with `join` set and
+    /// only when eligible, and a one-block group only when `single_too`.
+    /// One record per bin, so a bin's packed contribution is its
+    /// `total_bp + 1` and a group's packed length is the sum of those,
+    /// minus 1. No device.
+    #[test]
+    fn join_group_length_refusal_follows_join_eligibility_and_single_groups() {
+        let bin = |id: u32, total_bp: u64| Bin {
+            id,
+            record_ids: vec![0],
+            total_bp,
+        };
+        let visits = |bins: &[usize]| -> Vec<plan::Visit> {
+            bins.iter()
+                .map(|&bin| plan::Visit { bin, queries: 0..1 })
+                .collect()
+        };
+        let mut args = base_args();
+        args.join = true;
+        // A merge limit that takes both blocks together: their packed
+        // contributions sum to `JOIN_PLANE_MAX + 2`.
+        args.join_merge = JOIN_PLANE_MAX + 2;
+
+        let half = JOIN_PLANE_MAX / 2;
+        // (half + 1) + (JOIN_PLANE_MAX - half + 1) - 1 = JOIN_PLANE_MAX + 1.
+        let over_bins = vec![bin(0, half), bin(1, JOIN_PLANE_MAX - half)];
+        let over_part = vec![visits(&[0, 1])];
+        let err = refuse_long_join_groups(&args, &over_bins, &over_part, true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("a merged reference group"), "{err}");
+        assert_eq!(
+            err,
+            format!(
+                "--join cannot take a merged reference group of {} bases: its 32-bit packed positions overflow past {JOIN_PLANE_MAX} bases",
+                JOIN_PLANE_MAX + 1
+            )
+        );
+
+        let mut no_join = args.clone();
+        no_join.join = false;
+        assert!(refuse_long_join_groups(&no_join, &over_bins, &over_part, true, false).is_ok());
+        assert!(refuse_long_join_groups(&args, &over_bins, &over_part, false, false).is_ok());
+
+        // One base shorter in total: the packed length is exactly the bound.
+        let at_bins = vec![bin(0, half), bin(1, JOIN_PLANE_MAX - half - 1)];
+        assert!(refuse_long_join_groups(&args, &at_bins, &over_part, true, false).is_ok());
+
+        // One block past the bound, alone in its group: its packed length
+        // is its `total_bp` (the one separator is dropped).
+        let single_bins = vec![bin(0, JOIN_PLANE_MAX + 1)];
+        let single_part = vec![visits(&[0])];
+        let err = refuse_long_join_groups(&args, &single_bins, &single_part, true, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("a merged reference group"), "{err}");
+        assert!(refuse_long_join_groups(&args, &single_bins, &single_part, true, false).is_ok());
+    }
+
+    /// Needs a device: the command line parsed twice,
+    /// once plain and once with `--join --join-merge 13000 --join-windows 2` (a merge
+    /// limit joining two blocks), run through `run_cli_from` — the function
+    /// `cli_main` uses — writes byte-identical files. Needs the join's
+    /// features, which gate `gpu::join`.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn cli_join_gives_the_same_files() {
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut bases = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b"ACGT"[(x >> 61) as usize & 3]
+                })
+                .collect()
+        };
+        // The reference and query of `join_group_matches_ungrouped_files`.
+        let reference: Vec<Vec<u8>> = (0..8).map(|_| bases(3_000)).collect();
+        let mut query = Vec::new();
+        for (record, of) in [
+            (0, 500..2_500),
+            (1, 900..2_900),
+            (2, 0..700),
+            (3, 2_300..3_000),
+            (4, 0..400),
+            (7, 2_500..3_000),
+        ] {
+            query.extend(bases(300));
+            query.extend_from_slice(&reference[record][of]);
+        }
+        query.extend(bases(300));
+
+        let root = std::env::temp_dir().join(format!("hspz-join-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fasta = |name: &str, records: &[Vec<u8>]| {
+            let text: String = records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| format!(">{name}{i}\n{}\n", String::from_utf8_lossy(r)))
+                .collect();
+            let path = root.join(format!("{name}.fa"));
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let (reference, query) = (fasta("ref", &reference), fasta("qry", &[query]));
+        let argv = |output: &std::path::Path, joined: bool| {
+            let mut argv = vec![
+                "hspZ".to_owned(),
+                "run".to_owned(),
+                "-r".to_owned(),
+                reference.to_string_lossy().into_owned(),
+                "-q".to_owned(),
+                query.to_string_lossy().into_owned(),
+                "-o".to_owned(),
+                output.to_string_lossy().into_owned(),
+                "--kegalign-bins".to_owned(),
+                "-B".to_owned(),
+                "5000".to_owned(),
+                "--query-block-size".to_owned(),
+                "1000000".to_owned(),
+                "-t".to_owned(),
+                "2".to_owned(),
+            ];
+            if joined {
+                argv.extend(
+                    ["--join", "--join-merge", "13000", "--join-windows", "2"].map(str::to_owned),
+                );
+            } else {
+                argv.push("--no-join".to_owned());
+            }
+            argv
+        };
+        let files = |output: &std::path::Path| {
+            let mut files = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(output).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                files.insert(name, std::fs::read(&path).unwrap());
+            }
+            files
+        };
+
+        // The engine's own counts say whether the flags reached it: the same files alone would
+        // also be written by a run that ignored them.
+        let grouped = || crate::gpu::join::blocks_grouped();
+        let (start, refills_before, strands_before) = (
+            grouped(),
+            crate::gpu::join::windows_used().1,
+            crate::gpu::join::strands_joined(),
+        );
+        crate::run_cli_from(argv(&root.join("plain"), false)).unwrap();
+        assert_eq!(grouped(), start, "the plain run joined blocks as a group");
+        assert_eq!(
+            crate::gpu::join::strands_joined(),
+            strands_before,
+            "the plain run joined a strand"
+        );
+        crate::run_cli_from(argv(&root.join("joined"), true)).unwrap();
+        assert!(
+            grouped() > start,
+            "the joined run joined no blocks as a group"
+        );
+        // This run's windows refilled their stored bases: with 2 windows the
+        // first window is not resident yet and the second is another, so the
+        // refill counter rises on this run alone (under COUNTS_BLOCKS).
+        let refills = crate::gpu::join::windows_used().1;
+        assert!(
+            refills > refills_before,
+            "the joined run used no windows ({} refills)",
+            refills - refills_before
+        );
+        let (plain, joined) = (files(&root.join("plain")), files(&root.join("joined")));
+        assert!(!plain.is_empty(), "the plain run wrote no files");
+        assert_eq!(plain, joined, "the joined run wrote different files");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The reference and query pair of `cli_join_gives_the_same_files`,
+    /// written under `root`.
+    fn auto_join_fixture(root: &std::path::Path) -> (PathBuf, PathBuf) {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut bases = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b"ACGT"[(x >> 61) as usize & 3]
+                })
+                .collect()
+        };
+        let reference: Vec<Vec<u8>> = (0..8).map(|_| bases(3_000)).collect();
+        let mut query = Vec::new();
+        for (record, of) in [
+            (0, 500..2_500),
+            (1, 900..2_900),
+            (2, 0..700),
+            (3, 2_300..3_000),
+            (4, 0..400),
+            (7, 2_500..3_000),
+        ] {
+            query.extend(bases(300));
+            query.extend_from_slice(&reference[record][of]);
+        }
+        query.extend(bases(300));
+        let fasta = |name: &str, records: &[Vec<u8>]| {
+            let text: String = records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| format!(">{name}{i}\n{}\n", String::from_utf8_lossy(r)))
+                .collect();
+            let path = root.join(format!("{name}.fa"));
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let reference = fasta("ref", &reference);
+        let query = fasta("qry", &[query]);
+        (reference, query)
+    }
+
+    /// A command line for the small pair: eight records in four blocks of
+    /// two, one query block, plus `extra` join options.
+    fn auto_join_argv(
+        reference: &std::path::Path,
+        query: &std::path::Path,
+        output: &std::path::Path,
+        extra: &[&str],
+    ) -> Vec<String> {
+        let mut argv = vec![
+            "hspZ".to_owned(),
+            "run".to_owned(),
+            "-r".to_owned(),
+            reference.to_string_lossy().into_owned(),
+            "-q".to_owned(),
+            query.to_string_lossy().into_owned(),
+            "-o".to_owned(),
+            output.to_string_lossy().into_owned(),
+            "--kegalign-bins".to_owned(),
+            "-B".to_owned(),
+            "5000".to_owned(),
+            "--query-block-size".to_owned(),
+            "1000000".to_owned(),
+            "-t".to_owned(),
+            "2".to_owned(),
+        ];
+        argv.extend(extra.iter().map(|s| s.to_string()));
+        argv
+    }
+
+    /// The files of one output directory, by name.
+    fn auto_join_files(output: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(output).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            files.insert(name, std::fs::read(&path).unwrap());
+        }
+        files
+    }
+
+    /// Re-run `test` as a `--nocapture` child under marker `var`, with
+    /// `HSPZ_JOIN_TABLES_FREE` and `HSPZ_FOLD` set as given for the child.
+    fn spawn_auto_join_child(
+        var: &str,
+        test: &str,
+        tables_free: Option<&str>,
+        fold: Option<&str>,
+    ) -> std::process::Output {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                test,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(var, std::process::id().to_string())
+            .env(RESPAWN_DEPTH, "1")
+            .env_remove("HSPZ_JOIN_TABLES_FREE")
+            .env_remove("HSPZ_JOIN_WINDOW_WORDS")
+            .env_remove("HSPZ_JOIN_ENTRIES")
+            .env_remove("HSPZ_FOLD");
+        if let Some(value) = tables_free {
+            command.env("HSPZ_JOIN_TABLES_FREE", value);
+        }
+        if let Some(value) = fold {
+            command.env("HSPZ_FOLD", value);
+        }
+        command.output().expect("spawn the auto-join child")
+    }
+
+    /// The child's evidence, requiring its one test to pass.
+    fn auto_join_child_stderr(out: &std::process::Output) -> String {
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "auto-join child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("test result: ok. 1 passed; 0 failed"),
+            "auto-join child did not run the test body\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        stderr
+    }
+
+    /// Needs a device: a command line with no join option writes the files
+    /// of a `--no-join` run, with the join's report line and no line saying
+    /// the join is unused. The runs execute in a capture child, whose
+    /// standard error the parent asserts on.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn automatic_join_writes_the_plain_files_with_its_report_line() {
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let var = "HSPZ_TEST_AUTO_JOIN_REPORT_CHILD";
+        let test = "run::tests::automatic_join_writes_the_plain_files_with_its_report_line";
+        if !is_capture_child(var) {
+            refuse_second_respawn("automatic_join_writes_the_plain_files_with_its_report_line");
+            let out = spawn_auto_join_child(var, test, None, None);
+            let stderr = auto_join_child_stderr(&out);
+            let strands: Vec<&str> = stderr
+                .lines()
+                .filter(|line| line.starts_with("hspz lossless join: strands="))
+                .collect();
+            assert_eq!(strands.len(), 1, "child stderr:\n{stderr}");
+            assert!(
+                !stderr.contains("hspz lossless join: not used"),
+                "child stderr:\n{stderr}"
+            );
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("hspz-auto-join-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (reference, query) = auto_join_fixture(&root);
+        crate::run_cli_from(auto_join_argv(&reference, &query, &root.join("auto"), &[])).unwrap();
+        eprintln!("hspz-test-marker-after-auto");
+        crate::run_cli_from(auto_join_argv(
+            &reference,
+            &query,
+            &root.join("plain"),
+            &["--no-join"],
+        ))
+        .unwrap();
+        eprintln!("hspz-test-marker-after-plain");
+        let (auto, plain) = (
+            auto_join_files(&root.join("auto")),
+            auto_join_files(&root.join("plain")),
+        );
+        assert!(!auto.is_empty(), "the automatic run wrote no files");
+        assert_eq!(auto, plain, "the automatic run wrote different files");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Needs a device: a command line with a threshold below 0 and no join
+    /// option completes on the path without the join: exactly one line says
+    /// the join is not used in this run, no strands line prints, and the
+    /// files are those of the same command with `--no-join`. The runs
+    /// execute in a capture child.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn automatic_join_off_at_a_negative_threshold_writes_the_plain_files() {
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let var = "HSPZ_TEST_AUTO_JOIN_THRESHOLD_CHILD";
+        let test = "run::tests::automatic_join_off_at_a_negative_threshold_writes_the_plain_files";
+        if !is_capture_child(var) {
+            refuse_second_respawn(
+                "automatic_join_off_at_a_negative_threshold_writes_the_plain_files",
+            );
+            let out = spawn_auto_join_child(var, test, None, None);
+            let stderr = auto_join_child_stderr(&out);
+            let auto_section = stderr
+                .split("hspz-test-marker-after-auto")
+                .next()
+                .unwrap_or_default();
+            let refused: Vec<&str> = auto_section
+                .lines()
+                .filter(|line| line.starts_with("hspz lossless join: not used in this run ("))
+                .collect();
+            assert_eq!(
+                refused.len(),
+                1,
+                "not-used lines in the child's automatic section:\n{auto_section}"
+            );
+            assert!(
+                !auto_section.contains("hspz lossless join: strands="),
+                "child automatic section:\n{auto_section}"
+            );
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("hspz-auto-join-threshold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (reference, query) = auto_join_fixture(&root);
+        crate::run_cli_from(auto_join_argv(
+            &reference,
+            &query,
+            &root.join("auto"),
+            &["--hspthresh=-5"],
+        ))
+        .unwrap();
+        eprintln!("hspz-test-marker-after-auto");
+        crate::run_cli_from(auto_join_argv(
+            &reference,
+            &query,
+            &root.join("plain"),
+            &["--hspthresh=-5", "--no-join"],
+        ))
+        .unwrap();
+        eprintln!("hspz-test-marker-after-plain");
+        let (auto, plain) = (
+            auto_join_files(&root.join("auto")),
+            auto_join_files(&root.join("plain")),
+        );
+        assert!(!auto.is_empty(), "the automatic run wrote no files");
+        assert_eq!(auto, plain, "the automatic run wrote different files");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Needs a device: with the tables' free bytes at zero, no window count
+    /// fits: the automatic run writes the plain files, prints the per-block
+    /// line once per reference block (four blocks), runs each block on the
+    /// path without the join with the fold, and an explicit `--join` stops
+    /// with the tables refusal. The runs execute in a capture child.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn automatic_join_falls_back_per_block_when_no_window_count_fits() {
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let var = "HSPZ_TEST_AUTO_JOIN_FALLBACK_CHILD";
+        let test = "run::tests::automatic_join_falls_back_per_block_when_no_window_count_fits";
+        if !is_capture_child(var) {
+            refuse_second_respawn("automatic_join_falls_back_per_block_when_no_window_count_fits");
+            let out = spawn_auto_join_child(var, test, Some("0"), Some("1"));
+            let stderr = auto_join_child_stderr(&out);
+            let mut sections = stderr.split("hspz-test-marker-after-auto");
+            let auto_section = sections.next().unwrap_or_default();
+            let rest = sections.next().unwrap_or_default();
+            let plain_section = rest
+                .split("hspz-test-marker-after-plain")
+                .next()
+                .unwrap_or_default();
+            let per_block: Vec<&str> = auto_section
+                .lines()
+                .filter(|line| {
+                    line.starts_with("hspz lossless join: not used for the reference block ")
+                })
+                .collect();
+            assert_eq!(
+                per_block.len(),
+                4,
+                "per-block lines in the child's automatic section:\n{auto_section}"
+            );
+            assert!(
+                !auto_section.contains("hspz lossless join: not used in this run"),
+                "child automatic section:\n{auto_section}"
+            );
+            for (at, section) in [("automatic", auto_section), ("plain", plain_section)] {
+                assert!(
+                    section.contains("transition fold:")
+                        && section.contains("reference tables folded"),
+                    "the {at} section has no transition fold line:\n{section}"
+                );
+            }
+            // The fold report counts one table per folded visit: the
+            // automatic section folds each of the four blocks once.
+            let folded = auto_section
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("transition fold: ")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|count| count.parse::<u64>().ok())
+                })
+                .unwrap_or_else(|| panic!("no fold count in:\n{auto_section}"));
+            assert_eq!(folded, 4, "child automatic section:\n{auto_section}");
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("hspz-auto-join-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (reference, query) = auto_join_fixture(&root);
+        crate::run_cli_from(auto_join_argv(&reference, &query, &root.join("auto"), &[])).unwrap();
+        eprintln!("hspz-test-marker-after-auto");
+        crate::run_cli_from(auto_join_argv(
+            &reference,
+            &query,
+            &root.join("plain"),
+            &["--no-join"],
+        ))
+        .unwrap();
+        eprintln!("hspz-test-marker-after-plain");
+        let (auto, plain) = (
+            auto_join_files(&root.join("auto")),
+            auto_join_files(&root.join("plain")),
+        );
+        assert!(!auto.is_empty(), "the automatic run wrote no files");
+        assert_eq!(auto, plain, "the automatic run wrote different files");
+        let err = crate::run_cli_from(auto_join_argv(
+            &reference,
+            &query,
+            &root.join("strict"),
+            &["--join"],
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with("the join's proof tables take"),
+            "the strict run's error: {err}"
+        );
+        eprintln!("hspz-test-marker-after-strict");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Needs a device: with the tables' free bytes between the one-window
+    /// and two-window figures (computed here from the pure memory rule for
+    /// this fixture), the automatic run writes the plain files with more
+    /// than one window. The runs execute in a capture child.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn automatic_join_takes_several_windows_when_one_does_not_fit() {
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let var = "HSPZ_TEST_AUTO_JOIN_WINDOWS_CHILD";
+        let test = "run::tests::automatic_join_takes_several_windows_when_one_does_not_fit";
+        // One record of 4,000,000 bases, seed `111111`: every start of the
+        // six bases is a seed position, and the packed planes take
+        // 4,000,000/32 + 9 words. The largest of two windows is at most
+        // half the positions plus the longest list; 100,000 of slack covers
+        // that list by a wide margin for 4,096 words. The limit search
+        // leaves a further 8 MiB of slack inside the two-window fit.
+        let gib = 1u64 << 30;
+        let positions = 4_000_000u64 - 5;
+        let plane_words = 4_000_000u64 / 32 + 9;
+        let bytes_per_hit = crate::plan::device_bytes_per_hit(6, 1, 250_000, true).unwrap();
+        let case = |largest: Option<u64>, windows: u64, free: u64, limit: u64| {
+            crate::gpu::context::TablesCase {
+                positions,
+                plane_words,
+                entry_bytes: 32,
+                largest_window: largest,
+                windows,
+                list_ends: 4096,
+                hit_capacity: limit / bytes_per_hit.max(1),
+                bytes_per_hit,
+                max_hits: 1_000_000,
+                free,
+                hits_held: true,
+                beside_bytes: 0,
+            }
+        };
+        let mut limit = gib;
+        loop {
+            limit += 1 << 20;
+            assert!(limit < gib + (1 << 29), "no limit separates the counts");
+            let one = case(None, 1, limit, limit);
+            let two = case(
+                Some(positions / 2 + 100_000),
+                2,
+                limit.saturating_sub(8 << 20),
+                limit,
+            );
+            if crate::gpu::context::tables_fit(&one).is_err()
+                && crate::gpu::context::tables_fit(&two).is_ok()
+            {
+                break;
+            }
+        }
+        if !is_capture_child(var) {
+            refuse_second_respawn("automatic_join_takes_several_windows_when_one_does_not_fit");
+            let out = spawn_auto_join_child(var, test, Some(&limit.to_string()), None);
+            let stderr = auto_join_child_stderr(&out);
+            let auto_section = stderr
+                .split("hspz-test-marker-after-auto")
+                .next()
+                .unwrap_or_default();
+            let windows = auto_section
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("hspz join windows: ")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|count| count.parse::<u64>().ok())
+                })
+                .unwrap_or_else(|| panic!("no windows line in:\n{auto_section}"));
+            assert!(windows > 1, "windows line:\n{auto_section}");
+            assert!(
+                !stderr.contains("hspz lossless join: not used"),
+                "child stderr:\n{stderr}"
+            );
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("hspz-auto-join-windows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut bases = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b"ACGT"[(x >> 61) as usize & 3]
+                })
+                .collect()
+        };
+        let reference_record = bases(4_000_000);
+        let mut query = bases(300);
+        query.extend_from_slice(&reference_record[1000..1500]);
+        let fasta = |name: &str, records: &[Vec<u8>]| {
+            let text: String = records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| format!(">{name}{i}\n{}\n", String::from_utf8_lossy(r)))
+                .collect();
+            let path = root.join(format!("{name}.fa"));
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let reference = fasta("ref", &[reference_record]);
+        let query = fasta("qry", &[query]);
+        let argv = |output: &std::path::Path, extra: &[&str]| -> Vec<String> {
+            let mut argv = vec![
+                "hspZ".to_owned(),
+                "run".to_owned(),
+                "-r".to_owned(),
+                reference.to_string_lossy().into_owned(),
+                "-q".to_owned(),
+                query.to_string_lossy().into_owned(),
+                "-o".to_owned(),
+                output.to_string_lossy().into_owned(),
+                "--kegalign-bins".to_owned(),
+                "-B".to_owned(),
+                "10000000".to_owned(),
+                "--query-block-size".to_owned(),
+                "10000000".to_owned(),
+                "--seed".to_owned(),
+                "111111".to_owned(),
+                "--max-hits".to_owned(),
+                "1000000".to_owned(),
+                "-t".to_owned(),
+                "2".to_owned(),
+            ];
+            argv.extend(extra.iter().map(|s| s.to_string()));
+            argv
+        };
+        crate::run_cli_from(argv(&root.join("auto"), &[])).unwrap();
+        eprintln!("hspz-test-marker-after-auto");
+        crate::run_cli_from(argv(&root.join("plain"), &["--no-join"])).unwrap();
+        eprintln!("hspz-test-marker-after-plain");
+        let (auto, plain) = (
+            auto_join_files(&root.join("auto")),
+            auto_join_files(&root.join("plain")),
+        );
+        assert!(!auto.is_empty(), "the automatic run wrote no files");
+        assert_eq!(auto, plain, "the automatic run wrote different files");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Needs a device: with the tables' free bytes between the one-window
+    /// tables plus 1 GiB and that figure plus the join's own buffers (both
+    /// computed here from the pure functions for this fixture), the
+    /// automatic run does not take one window (it takes more, or falls
+    /// back) and writes the plain files, while `--join` with the same
+    /// setting runs with one window and writes the same files. The runs
+    /// execute in a capture child.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn automatic_join_counts_its_own_buffers_beside_the_tables() {
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let var = "HSPZ_TEST_AUTO_JOIN_BESIDE_CHILD";
+        let test = "run::tests::automatic_join_counts_its_own_buffers_beside_the_tables";
+        // The fixture of `automatic_join_takes_several_windows_when_one_does_not_fit`:
+        // one record of 4,000,000 bases, seed `111111` (4,096 words), and an
+        // 800-base query. The largest of two windows is at most half the
+        // positions plus the longest list; 100,000 of slack covers that list
+        // by a wide margin for 4,096 words, and the two-window case keeps a
+        // further 8 MiB of slack inside its fit.
+        let gib = 1u64 << 30;
+        let positions = 4_000_000u64 - 5;
+        let plane_words = 4_000_000u64 / 32 + 9;
+        let bytes_per_hit = crate::plan::device_bytes_per_hit(6, 1, 250_000, true).unwrap();
+        let beside = crate::gpu::join::join_own_buffers_bytes(4096, 800);
+        let case = |largest: Option<u64>, windows: u64, free: u64, limit: u64, beside: u64| {
+            crate::gpu::context::TablesCase {
+                positions,
+                plane_words,
+                entry_bytes: 32,
+                largest_window: largest,
+                windows,
+                list_ends: 4096,
+                hit_capacity: limit / bytes_per_hit.max(1),
+                bytes_per_hit,
+                max_hits: 1_000_000,
+                free,
+                hits_held: true,
+                beside_bytes: beside,
+            }
+        };
+        let wide = gib + (1 << 32);
+        let tables = crate::gpu::context::tables_fit(&case(None, 1, wide, wide, 0))
+            .unwrap()
+            .bytes;
+        assert!(beside > 1, "beside bytes {beside}");
+        let limit = tables + gib + beside / 2;
+        assert!(
+            crate::gpu::context::tables_fit(&case(None, 1, limit, limit, 0)).is_ok(),
+            "the explicit one-window case fits at {limit}"
+        );
+        assert!(
+            crate::gpu::context::tables_fit(&case(None, 1, limit, limit, beside)).is_err(),
+            "the automatic one-window case is refused at {limit}"
+        );
+        assert!(
+            crate::gpu::context::tables_fit(&case(
+                Some(positions / 2 + 100_000),
+                2,
+                limit - (8 << 20),
+                limit,
+                beside
+            ))
+            .is_ok(),
+            "an automatic two-window case fits at {limit}"
+        );
+        if !is_capture_child(var) {
+            refuse_second_respawn("automatic_join_counts_its_own_buffers_beside_the_tables");
+            let out = spawn_auto_join_child(var, test, Some(&limit.to_string()), None);
+            let stderr = auto_join_child_stderr(&out);
+            let mut sections = stderr.split("hspz-test-marker-after-auto");
+            let auto_section = sections.next().unwrap_or_default();
+            let rest = sections.next().unwrap_or_default();
+            let plain_section = rest
+                .split("hspz-test-marker-after-plain")
+                .next()
+                .unwrap_or_default();
+            let strict_section = rest
+                .split("hspz-test-marker-after-plain")
+                .nth(1)
+                .unwrap_or_default();
+            let windows = auto_section
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("hspz join windows: ")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|count| count.parse::<u64>().ok())
+                })
+                .unwrap_or(0);
+            let fell_back =
+                auto_section.contains("hspz lossless join: not used for the reference block");
+            assert!(
+                windows > 1 || fell_back,
+                "the automatic run took one window:\n{auto_section}"
+            );
+            assert!(
+                !strict_section.contains("hspz join windows:"),
+                "the explicit run took several windows:\n{strict_section}"
+            );
+            assert!(
+                !strict_section.contains("hspz lossless join: not used"),
+                "child strict section:\n{strict_section}"
+            );
+            assert!(
+                strict_section
+                    .lines()
+                    .any(|line| line.starts_with("hspz lossless join: strands=")),
+                "the explicit run did not join:\n{strict_section}"
+            );
+            assert!(
+                !plain_section
+                    .lines()
+                    .any(|line| line.starts_with("hspz lossless join: strands=")),
+                "the plain run joined:\n{plain_section}"
+            );
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("hspz-auto-join-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut bases = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b"ACGT"[(x >> 61) as usize & 3]
+                })
+                .collect()
+        };
+        let reference_record = bases(4_000_000);
+        let mut query = bases(300);
+        query.extend_from_slice(&reference_record[1000..1500]);
+        let fasta = |name: &str, records: &[Vec<u8>]| {
+            let text: String = records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| format!(">{name}{i}\n{}\n", String::from_utf8_lossy(r)))
+                .collect();
+            let path = root.join(format!("{name}.fa"));
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let reference = fasta("ref", &[reference_record]);
+        let query = fasta("qry", &[query]);
+        let argv = |output: &std::path::Path, extra: &[&str]| -> Vec<String> {
+            let mut argv = vec![
+                "hspZ".to_owned(),
+                "run".to_owned(),
+                "-r".to_owned(),
+                reference.to_string_lossy().into_owned(),
+                "-q".to_owned(),
+                query.to_string_lossy().into_owned(),
+                "-o".to_owned(),
+                output.to_string_lossy().into_owned(),
+                "--kegalign-bins".to_owned(),
+                "-B".to_owned(),
+                "10000000".to_owned(),
+                "--query-block-size".to_owned(),
+                "10000000".to_owned(),
+                "--seed".to_owned(),
+                "111111".to_owned(),
+                "--max-hits".to_owned(),
+                "1000000".to_owned(),
+                "-t".to_owned(),
+                "2".to_owned(),
+            ];
+            argv.extend(extra.iter().map(|s| s.to_string()));
+            argv
+        };
+        crate::run_cli_from(argv(&root.join("auto"), &[])).unwrap();
+        eprintln!("hspz-test-marker-after-auto");
+        crate::run_cli_from(argv(&root.join("plain"), &["--no-join"])).unwrap();
+        eprintln!("hspz-test-marker-after-plain");
+        crate::run_cli_from(argv(&root.join("strict"), &["--join"])).unwrap();
+        eprintln!("hspz-test-marker-after-strict");
+        let (auto, plain, strict) = (
+            auto_join_files(&root.join("auto")),
+            auto_join_files(&root.join("plain")),
+            auto_join_files(&root.join("strict")),
+        );
+        assert!(!auto.is_empty(), "the automatic run wrote no files");
+        assert_eq!(auto, plain, "the automatic run wrote different files");
+        assert_eq!(strict, plain, "the explicit run wrote different files");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Needs a device: four blocks joined as one give the files and the counts
+    /// that they give one by one. With a small `--max-hits` a chunk ends in the first block,
+    /// whose unit is then done by itself, and in no other; without it, in none.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn join_group_matches_ungrouped_files() {
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut bases = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b"ACGT"[(x >> 61) as usize & 3]
+                })
+                .collect()
+        };
+        // Two records a block. The query has 2,000 bases of both of the first block's and
+        // less of the others': those end at a block's first and last base.
+        let reference: Vec<Vec<u8>> = (0..8).map(|_| bases(3_000)).collect();
+        let mut query = Vec::new();
+        for (record, of) in [
+            (0, 500..2_500),
+            (1, 900..2_900),
+            (2, 0..700),
+            (3, 2_300..3_000),
+            (4, 0..400),
+            (7, 2_500..3_000),
+        ] {
+            query.extend(bases(300));
+            query.extend_from_slice(&reference[record][of]);
+        }
+        query.extend(bases(300));
+
+        let root = std::env::temp_dir().join(format!("hspz-join-group-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let fasta = |name: &str, records: &[Vec<u8>]| {
+            let text: String = records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| format!(">{name}{i}\n{}\n", String::from_utf8_lossy(r)))
+                .collect();
+            let path = root.join(format!("{name}.fa"));
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let (reference, query) = (fasta("ref", &reference), fasta("qry", &[query]));
+        let files = |name: &str, max_hits: Option<u32>, join_merge: u64| {
+            let mut args = base_args();
+            args.reference = Some(reference.clone());
+            args.query = Some(query.clone());
+            args.output = root.join(name);
+            // In the records' order, a block being closed once it is longer than this.
+            args.kegalign_bins = true;
+            args.seq_block_size = 5_000;
+            args.query_block_size = Some(1_000_000);
+            args.threads = 2;
+            args.join = true;
+            args.join_merge = join_merge;
+            args.max_hits = max_hits.unwrap_or(args.max_hits);
+            let mut counts = run(&args, 0.0, Instant::now()).unwrap();
+            // How many hits of one match the join extends together depends on the layout.
+            counts.raw_hsps = 0;
+            let mut files = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(&args.output).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                files.insert(name, std::fs::read(&path).unwrap());
+            }
+            (files, counts)
+        };
+        let blocks = || crate::gpu::join::blocks_grouped();
+        let start = blocks();
+        let (ends, whole) = (files("ends", Some(3_000), 0), files("whole", None, 0));
+        assert_eq!(blocks(), start);
+        // One group of four, then two of two.
+        assert_eq!(files("ends_grouped", Some(3_000), 100_000), ends);
+        assert_eq!(blocks(), start + 4);
+        assert_eq!(files("whole_grouped", None, 13_000), whole);
+        assert_eq!(blocks(), start + 8);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // The fixture is what it says: six matches or more, and others with the small
+        // `--max-hits` in the first block alone.
+        let lines = |files: std::collections::BTreeMap<String, Vec<u8>>| -> Vec<String> {
+            let text = files.into_values().map(|v| String::from_utf8(v).unwrap());
+            text.flat_map(|t| t.lines().map(str::to_owned).collect::<Vec<_>>())
+                .collect()
+        };
+        let (mut ends, mut whole) = (lines(ends.0), lines(whole.0));
+        assert!(whole.len() >= 6, "{whole:?}");
+        assert_ne!(ends, whole);
+        for lines in [&mut ends, &mut whole] {
+            lines.retain(|l| !l.starts_with("ref0\t") && !l.starts_with("ref1\t"));
+        }
+        assert!(ends.len() >= 4 && ends == whole, "{ends:?} {whole:?}");
+    }
+
+    /// Needs a device: on the fixture of
+    /// `join_group_matches_ungrouped_files`, groups of one block stay on
+    /// the per-block path: they give the files of the whole-reference run
+    /// and do not count as grouped runs.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn join_groups_of_one_stay_on_the_per_block_path() {
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut bases = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b"ACGT"[(x >> 61) as usize & 3]
+                })
+                .collect()
+        };
+        // Two records a block. The query has 2,000 bases of both of the first block's and
+        // less of the others': those end at a block's first and last base.
+        let reference: Vec<Vec<u8>> = (0..8).map(|_| bases(3_000)).collect();
+        let mut query = Vec::new();
+        for (record, of) in [
+            (0, 500..2_500),
+            (1, 900..2_900),
+            (2, 0..700),
+            (3, 2_300..3_000),
+            (4, 0..400),
+            (7, 2_500..3_000),
+        ] {
+            query.extend(bases(300));
+            query.extend_from_slice(&reference[record][of]);
+        }
+        query.extend(bases(300));
+
+        let root =
+            std::env::temp_dir().join(format!("hspz-join-singletons-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let fasta = |name: &str, records: &[Vec<u8>]| {
+            let text: String = records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| format!(">{name}{i}\n{}\n", String::from_utf8_lossy(r)))
+                .collect();
+            let path = root.join(format!("{name}.fa"));
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let (reference, query) = (fasta("ref", &reference), fasta("qry", &[query]));
+        let files = |name: &str,
+                     join_merge: u64|
+         -> Fallible<(std::collections::BTreeMap<String, Vec<u8>>, Stats)> {
+            let mut args = base_args();
+            args.reference = Some(reference.clone());
+            args.query = Some(query.clone());
+            args.output = root.join(name);
+            // In the records' order, a block being closed once it is longer than this.
+            args.kegalign_bins = true;
+            args.seq_block_size = 5_000;
+            args.query_block_size = Some(1_000_000);
+            args.threads = 2;
+            args.join = true;
+            args.join_merge = join_merge;
+            let mut counts = run(&args, 0.0, Instant::now())?;
+            // How many hits of one match the join extends together depends on the layout.
+            counts.raw_hsps = 0;
+            let mut files = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(&args.output).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                files.insert(name, std::fs::read(&path).unwrap());
+            }
+            Ok((files, counts))
+        };
+        let blocks = || crate::gpu::join::blocks_grouped();
+        let start = blocks();
+        let whole = files("whole", 0).unwrap();
+        assert_eq!(blocks(), start);
+        // Groups of one block give the whole-reference run's files and stay
+        // off the grouped count: a merge size of 1 joins each block by itself.
+        assert_eq!(files("singletons", 1).unwrap(), whole);
+        assert_eq!(blocks(), start);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Needs a device: two merged groups, one run in 8 windows and one in
+    /// 16 windows, give the files of the whole-reference run. The block
+    /// count and the process-wide windows maximum cannot show two groups
+    /// in a process where other runs have raised them, so the parent
+    /// re-runs this test as an isolated `--nocapture` child (with both join
+    /// knobs cleared in the child) and asserts on the child's stderr:
+    /// exactly two engine lines at each window count. The child asserts
+    /// the refill counter rose on each grouped run (its success is the
+    /// parent's gate) and does the runs and the file comparison.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn two_groups_in_8_and_16_windows_give_whole_files() {
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_capture_child("HSPZ_TEST_TWO_GROUPS_CHILD") {
+            let out = spawn_capture_child(
+                "HSPZ_TEST_TWO_GROUPS_CHILD",
+                "run::tests::two_groups_in_8_and_16_windows_give_whole_files",
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                out.status.success(),
+                "two-groups child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            for windows in [8, 16] {
+                assert_eq!(
+                    stderr
+                        .matches(&format!("hspz join windows: {windows} windows of"))
+                        .count(),
+                    2,
+                    "exactly two groups ran in {windows} windows:\n{stderr}"
+                );
+            }
+            // The child asserted the refill counter rose on each grouped run;
+            // this path prints no join report line to read it back from.
+            return;
+        }
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut bases = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b"ACGT"[(x >> 61) as usize & 3]
+                })
+                .collect()
+        };
+        let reference: Vec<Vec<u8>> = (0..8).map(|_| bases(3_000)).collect();
+        let mut query = Vec::new();
+        for (record, of) in [
+            (0, 500..2_500),
+            (1, 900..2_900),
+            (2, 0..700),
+            (3, 2_300..3_000),
+            (4, 0..400),
+            (7, 2_500..3_000),
+        ] {
+            query.extend(bases(300));
+            query.extend_from_slice(&reference[record][of]);
+        }
+        query.extend(bases(300));
+
+        let root = std::env::temp_dir().join(format!("hspz-two-groups-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let fasta = |name: &str, records: &[Vec<u8>]| {
+            let text: String = records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| format!(">{name}{i}\n{}\n", String::from_utf8_lossy(r)))
+                .collect();
+            let path = root.join(format!("{name}.fa"));
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let (reference, query) = (fasta("ref", &reference), fasta("qry", &[query]));
+        // name, join_merge, join_windows (12,004 = two blocks a group on this fixture).
+        let files = |name: &str,
+                     join_merge: u64,
+                     join_windows: u32|
+         -> Fallible<(std::collections::BTreeMap<String, Vec<u8>>, Stats)> {
+            let mut args = base_args();
+            args.reference = Some(reference.clone());
+            args.query = Some(query.clone());
+            args.output = root.join(name);
+            args.kegalign_bins = true;
+            args.seq_block_size = 5_000;
+            args.query_block_size = Some(1_000_000);
+            args.threads = 2;
+            args.join = true;
+            args.join_merge = join_merge;
+            args.join_windows = join_windows;
+            let mut counts = run(&args, 0.0, Instant::now())?;
+            counts.raw_hsps = 0;
+            let mut files = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(&args.output).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                files.insert(name, std::fs::read(&path).unwrap());
+            }
+            Ok((files, counts))
+        };
+        let refills = || crate::gpu::join::windows_used().1;
+        let whole = files("whole", 0, 0).unwrap();
+        let before = refills();
+        assert_eq!(files("two_groups_w8", 12_004, 8).unwrap(), whole);
+        assert!(
+            refills() > before,
+            "the refill counter rose on the 8-window run ({} -> {})",
+            before,
+            refills()
+        );
+        let before = refills();
+        assert_eq!(files("two_groups_w16", 12_004, 16).unwrap(), whole);
+        assert!(
+            refills() > before,
+            "the refill counter rose on the 16-window run ({} -> {})",
+            before,
+            refills()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// This process's parent pid, from `/proc/self/stat` (the tests that re-run
+    /// themselves as a `--nocapture` child below run on Linux).
+    fn capture_parent_pid() -> String {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        stat.rsplit(')')
+            .next()
+            .and_then(|rest| rest.split_whitespace().nth(1))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Whether this invocation is the capture child a parent test spawned for `var`:
+    /// the marker carries the parent's own pid, which only the parent's invocation can
+    /// produce, so a marker variable inherited from the environment (someone else's
+    /// "1", or a dead parent's pid) does not make this invocation skip its assertions.
+    fn is_capture_child(var: &str) -> bool {
+        std::env::var(var).is_ok_and(|v| v == capture_parent_pid())
+    }
+
+    /// The variable a test that re-runs itself sets for its child:
+    /// a child that does not recognise
+    /// itself (the parent's pid cannot be read) must not re-run again.
+    const RESPAWN_DEPTH: &str = "HSPZ_TEST_RESPAWN_DEPTH";
+
+    /// Panics in a process that is already such a child.
+    fn refuse_second_respawn(test: &str) {
+        assert!(
+            std::env::var_os(RESPAWN_DEPTH).is_none(),
+            "{test}: this process is already a re-run of the test and does not recognise itself; not re-running again"
+        );
+    }
+
+    /// Re-run `test` as a `--nocapture` child under marker `var` (this process's pid),
+    /// with the join's own knobs cleared so the child's windows are the run's.
+    fn spawn_capture_child(var: &str, test: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            // The tests that use this child are marked `#[ignore = "needs a device"]` (they need a
+            // device): the child must be told to run its one test all the same.
+            .args([
+                "--exact",
+                test,
+                "--nocapture",
+                "--test-threads=1",
+                "--include-ignored",
+            ])
+            .env(var, std::process::id().to_string())
+            .env_remove("HSPZ_JOIN_ENTRIES")
+            .env_remove("HSPZ_JOIN_WINDOW_WORDS")
+            .env_remove("HSPZ_GATE_SIEVE")
+            .output()
+            .expect("spawn the capture child")
+    }
+
+    /// The HSPs of an interval's strand are those of the parts in their order, and a
+    /// unit of which a part ended early has no pass.
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn parts_of_a_unit_are_united_in_order() {
+        let hsp = |at| SegmentPair {
+            ref_start: at,
+            query_start: at + 1,
+            len: 20,
+            score: 3_000,
+        };
+        // Two intervals. The first part has nothing in the second one, the last one is empty.
+        let part = |at: u32| {
+            let list = |from: u32, n| (from..from + n).map(hsp).collect::<Vec<_>>();
+            let mut pass = Pass {
+                intervals: vec![
+                    (list(at, 2), list(at + 100, 3)),
+                    (list(at + 200, at % 7), list(at + 300, at % 5)),
+                ],
+                ..Pass::default()
+            };
+            let hsps = |(plus, minus): &(Vec<_>, Vec<_>)| (plus.len() + minus.len()) as u64;
+            pass.stats.hsps = pass.intervals.iter().map(hsps).sum();
+            pass
+        };
+        let empty = || Pass {
+            intervals: vec![Default::default(); 2],
+            ..Pass::default()
+        };
+        let starts = [35u32, 1_003, 2_001];
+        let parts = || -> Vec<_> { starts.iter().map(|&at| Some(part(at))).collect() };
+        let mut all = parts();
+        all.push(Some(empty()));
+        let whole = unite(all).unwrap();
+        let mut hsps = 0;
+        for (i, (plus, minus)) in whole.intervals.iter().enumerate() {
+            let of = |f: fn(&(Vec<SegmentPair>, Vec<SegmentPair>)) -> &Vec<SegmentPair>| {
+                let lists = starts.iter().map(|&at| f(&part(at).intervals[i]).clone());
+                lists.collect::<Vec<_>>().concat()
+            };
+            assert_eq!(plus, &of(|lists| &lists.0));
+            assert_eq!(minus, &of(|lists| &lists.1));
+            hsps += (plus.len() + minus.len()) as u64;
+        }
+        assert_eq!(whole.stats.hsps, hsps);
+        for ended in 0..3 {
+            let mut parts = parts();
+            parts[ended] = None;
+            assert!(unite(parts).is_none(), "{ended}");
+        }
+    }
+
+    /// Needs a device: workers that share the query, each with all reference blocks,
+    /// give the files of one worker. Also where a chunk ends at `--max-hits`, whose unit is
+    /// then done by itself, and where a worker has no chunk at all.
+    #[cfg(all(
+        feature = "find-hits-groups",
+        feature = "ref-loc-buckets",
+        feature = "gate-sieve"
+    ))]
+    #[test]
+    #[ignore = "needs a device"]
+    fn join_shares_match_one_worker() {
+        let _turn = COUNTS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut bases = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b"ACGT"[(x >> 61) as usize & 3]
+                })
+                .collect()
+        };
+        // Four blocks of two records. Only the first block has matches longer than a chunk of
+        // 900 bases.
+        let reference: Vec<Vec<u8>> = (0..8).map(|_| bases(3_000)).collect();
+        // Record, part of it, strand. Two query blocks: the first record, and the others.
+        let matches: [&[(usize, std::ops::Range<usize>, bool)]; 3] = [
+            &[
+                (0, 500..2_500, false),
+                (2, 0..700, false),
+                (1, 900..2_900, true),
+            ],
+            &[(3, 2_300..3_000, true), (4, 0..400, false)],
+            &[(7, 2_500..3_000, false), (6, 100..800, true)],
+        ];
+        let query: Vec<Vec<u8>> = matches
+            .iter()
+            .map(|matches| {
+                let mut record = bases(300);
+                for (from, of, minus) in matches.iter() {
+                    let part = &reference[*from][of.clone()];
+                    if *minus {
+                        record.extend(part.iter().rev().map(|b| match b {
+                            b'A' => b'T',
+                            b'C' => b'G',
+                            b'G' => b'C',
+                            _ => b'A',
+                        }));
+                    } else {
+                        record.extend_from_slice(part);
+                    }
+                    record.extend(bases(300));
+                }
+                record
+            })
+            .collect();
+
+        let root = std::env::temp_dir().join(format!("hspz-join-shares-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let fasta = |name: &str, records: &[Vec<u8>]| {
+            let text: String = records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| format!(">{name}{i}\n{}\n", String::from_utf8_lossy(r)))
+                .collect();
+            let path = root.join(format!("{name}.fa"));
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let (reference, query) = (fasta("ref", &reference), fasta("qry", &query));
+        // Its name, `--max-hits`, the length of a chunk and of a query block.
+        type Layout = (&'static str, u32, u32, u32);
+        let files = |(name, max_hits, chunk, query_block): Layout, join_merge, workers: usize| {
+            let mut args = base_args();
+            args.reference = Some(reference.clone());
+            args.query = Some(query.clone());
+            args.output = root.join(format!("{name}_{workers}_{join_merge}"));
+            // In the records' order, a block being closed once it is longer than this.
+            args.kegalign_bins = true;
+            args.seq_block_size = 5_000;
+            args.query_block_size = Some(query_block);
+            args.wga_chunk_size = chunk;
+            args.lastz_interval_size = 2_500.max(chunk);
+            args.threads = 2;
+            args.join = true;
+            args.join_merge = join_merge;
+            args.join_deal_query = workers > 1;
+            args.gpus = workers;
+            args.max_hits = max_hits;
+            let mut counts = run(&args, 0.0, Instant::now()).unwrap();
+            // How many hits of one match the join extends together depends on the layout.
+            counts.raw_hsps = 0;
+            let mut files = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(&args.output).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                files.insert(name, std::fs::read(&path).unwrap());
+            }
+            (files, counts)
+        };
+        // No chunk has 50,000 hits; by default every worker would take the memory of a card. The
+        // last one has a single chunk for each strand, so one of three workers has none.
+        let layouts: [Layout; 3] = [
+            ("ends", 800, 900, 5_000),
+            ("whole", 50_000, 900, 5_000),
+            ("long", 50_000, 10_000, 100_000),
+        ];
+        let [ends, whole, long] = layouts.map(|layout| files(layout, 0, 1));
+        let mut twice = 0;
+        // All four reference blocks as one group, or two groups of two.
+        for (workers, want, layout, merge) in [
+            (2, &ends, layouts[0], 13_000),
+            (3, &ends, layouts[0], 100_000),
+            (2, &whole, layouts[1], 13_000),
+            (3, &long, layouts[2], 100_000),
+        ] {
+            let name = layout.0;
+            let blocks = crate::gpu::join::blocks_grouped();
+            let got = files(layout, merge, workers);
+            assert!(got.0 == want.0, "{name}, {workers} workers: other files");
+            assert_eq!(got.1.hsps, want.1.hsps, "{name}, {workers} workers");
+            // A position at which a share ends between two intervals is seeded by both
+            // workers: a word and its 12 variants, in four blocks.
+            let seeds = got.1.seeds - want.1.seeds;
+            assert!(
+                seeds % 52 == 0 && seeds <= 52 * (workers as u64 - 1),
+                "{seeds}"
+            );
+            assert!(got.1.seed_hits >= want.1.seed_hits);
+            assert!(seeds > 0 || got.1.seed_hits == want.1.seed_hits);
+            twice += seeds / 52;
+            let grouped = crate::gpu::join::blocks_grouped() - blocks;
+            assert_eq!(grouped, 4 * workers as u64, "{name}, {workers} workers");
+        }
+        assert!(twice > 0, "no share ended between two intervals");
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // The fixture is what it says: matches on both strands, and others with the small
+        // `--max-hits` in the first block alone.
+        let lines = |files: &std::collections::BTreeMap<String, Vec<u8>>| -> Vec<String> {
+            let text = files
+                .values()
+                .map(|v| String::from_utf8(v.clone()).unwrap());
+            text.flat_map(|t| t.lines().map(str::to_owned).collect::<Vec<_>>())
+                .collect()
+        };
+        let (mut ends, mut whole) = (lines(&ends.0), lines(&whole.0));
+        for strand in ["\t+", "\t-"] {
+            assert!(
+                whole.iter().filter(|l| l.contains(strand)).count() >= 3,
+                "{whole:?}"
+            );
+        }
+        assert_ne!(ends, whole);
+        for lines in [&mut ends, &mut whole] {
+            lines.retain(|l| !l.starts_with("ref0\t") && !l.starts_with("ref1\t"));
+        }
+        assert!(ends.len() >= 5 && ends == whole, "{ends:?} {whole:?}");
     }
 
     /// Env-gated N1 census: a 300 bp query with a 25-bp uppercase island

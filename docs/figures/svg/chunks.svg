@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="1800" height="600" viewBox="0 0 1800 600">
+<rect id="ground" x="0" y="0" width="1800" height="600" fill="#FAF9F5"/>
+<g id="case_0" inkscape:groupmode="layer" inkscape:label="Two seed hits, one HSP">
+<text font-family="Arial, Helvetica, sans-serif" font-size="36" fill="#1F1E1D" stroke="#1F1E1D" stroke-width="0.94" stroke-linejoin="round" letter-spacing="0.43" text-anchor="start" xml:space="preserve"><tspan x="70" y="104">Two seed hits, one HSP</tspan></text>
+<rect x="110" y="170" width="300" height="300" rx="0" fill="#FFFFFF" stroke="#4A4946" stroke-width="3"/>
+<path d="M160.00 220.00C220.00 280.00 300.00 360.00 360.00 420.00" fill="none" stroke="#4A4946" stroke-width="20" stroke-linejoin="round" stroke-linecap="round" />
+<path d="M160.00 220.00C220.00 280.00 300.00 360.00 360.00 420.00" fill="none" stroke="#5C8A3A" stroke-width="16" stroke-linejoin="round" stroke-linecap="round" />
+<circle cx="232.0" cy="292.0" r="11" fill="#FFFFFF" stroke="#4A4946" stroke-width="2.4"/>
+<circle cx="288.0" cy="348.0" r="11" fill="#FFFFFF" stroke="#4A4946" stroke-width="2.4"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#66655F" text-anchor="end" xml:space="preserve"><tspan x="394" y="214">reference</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#66655F" text-anchor="start" xml:space="preserve"><tspan x="126" y="448">query</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#66655F" text-anchor="start" xml:space="preserve"><tspan x="70" y="530">two hits on one diagonal are</tspan><tspan x="70" y="564.8">extended to the same HSP</tspan></text>
+</g>
+<g id="case_1" inkscape:groupmode="layer" inkscape:label="One chunk: one copy">
+<text font-family="Arial, Helvetica, sans-serif" font-size="36" fill="#1F1E1D" stroke="#1F1E1D" stroke-width="0.94" stroke-linejoin="round" letter-spacing="0.43" text-anchor="start" xml:space="preserve"><tspan x="640" y="104">One chunk: one copy</tspan></text>
+<rect x="642" y="216" width="462" height="68" rx="12" fill="#FBF2D3" stroke="#4A4946" stroke-width="2"/>
+<circle cx="664.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="702.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="740.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="778.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="816.0" cy="250.0" r="9.5" fill="#5C8A3A" stroke="#4A4946" stroke-width="2"/>
+<circle cx="854.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="892.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="930.0" cy="250.0" r="9.5" fill="#5C8A3A" stroke="#4A4946" stroke-width="2"/>
+<circle cx="968.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="1006.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="1044.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="1082.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<line x1="873.0" y1="298.0" x2="873.0" y2="355.2" stroke="#4A4946" stroke-width="2.6" stroke-linecap="round"/>
+<path d="M873.0 368.0L865.6 352.0L880.4 352.0Z" fill="#4A4946"/>
+<rect x="781" y="380" width="184" height="30" rx="6" fill="#5C8A3A" stroke="#4A4946" stroke-width="2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#66655F" text-anchor="start" xml:space="preserve"><tspan x="640" y="170">the seed hits of one chunk</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#66655F" text-anchor="start" xml:space="preserve"><tspan x="640" y="530">the two HSPs are the same,</tspan><tspan x="640" y="564.8">so one of them is removed</tspan></text>
+</g>
+<g id="case_2" inkscape:groupmode="layer" inkscape:label="Two chunks: two copies">
+<text font-family="Arial, Helvetica, sans-serif" font-size="36" fill="#1F1E1D" stroke="#1F1E1D" stroke-width="0.94" stroke-linejoin="round" letter-spacing="0.43" text-anchor="start" xml:space="preserve"><tspan x="1230" y="104">Two chunks: two copies</tspan></text>
+<rect x="1232" y="216" width="234" height="68" rx="12" fill="#FBF2D3" stroke="#4A4946" stroke-width="2"/>
+<rect x="1486" y="216" width="234" height="68" rx="12" fill="#FBF2D3" stroke="#4A4946" stroke-width="2"/>
+<circle cx="1254.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="1292.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="1330.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="1368.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="1406.0" cy="250.0" r="9.5" fill="#5C8A3A" stroke="#4A4946" stroke-width="2"/>
+<circle cx="1444.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="1508.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="1546.0" cy="250.0" r="9.5" fill="#5C8A3A" stroke="#4A4946" stroke-width="2"/>
+<circle cx="1584.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="1622.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="1660.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<circle cx="1698.0" cy="250.0" r="6" fill="#FFFFFF" stroke="#A09E95" stroke-width="1.5"/>
+<line x1="1476.0" y1="186.0" x2="1476.0" y2="314.0" stroke="#4A4946" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="7 6"/>
+<line x1="1349.0" y1="298.0" x2="1349.0" y2="355.2" stroke="#4A4946" stroke-width="2.6" stroke-linecap="round"/>
+<path d="M1349.0 368.0L1341.6 352.0L1356.4 352.0Z" fill="#4A4946"/>
+<rect x="1257" y="380" width="184" height="30" rx="6" fill="#5C8A3A" stroke="#4A4946" stroke-width="2"/>
+<line x1="1603.0" y1="298.0" x2="1603.0" y2="355.2" stroke="#4A4946" stroke-width="2.6" stroke-linecap="round"/>
+<path d="M1603.0 368.0L1595.6 352.0L1610.4 352.0Z" fill="#4A4946"/>
+<rect x="1511" y="380" width="184" height="30" rx="6" fill="#5C8A3A" stroke="#4A4946" stroke-width="2"/>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#66655F" text-anchor="start" xml:space="preserve"><tspan x="1230" y="170">a cut falls between the hits</tspan></text>
+<text font-family="Arial, Helvetica, sans-serif" font-size="29" fill="#66655F" text-anchor="start" xml:space="preserve"><tspan x="1230" y="530">each chunk keeps its own</tspan><tspan x="1230" y="564.8">HSP, so it is written twice</tspan></text>
+</g>
+</svg>

@@ -37,7 +37,8 @@ struct Row {
 /// An ordered, accumulating set of named phases.
 ///
 /// # Example
-/// ```
+/// (The item is private to the crate, so this is not run as a doctest.)
+/// ```ignore
 /// let mut p = Phases::new();
 /// p.add("parse", std::time::Duration::from_millis(12));
 /// assert!(p.total_ms() >= 12.0);

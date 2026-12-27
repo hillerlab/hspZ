@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url"
 const docsRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const journeysRoot = join(docsRoot, "src", "journeys")
 const repoRoot = resolve(docsRoot, "..")
-const requiredFields = ["WHAT GOES IN", "WHAT HAPPENS", "WHAT COMES OUT", "INVARIANT"]
+// IN SHORT is the one sentence a reader sees first; the other four are shown under friendlier labels.
+const requiredFields = ["IN SHORT", "WHAT GOES IN", "WHAT HAPPENS", "WHAT COMES OUT", "INVARIANT"]
 const ids = new Set()
 const errors = []
 

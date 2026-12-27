@@ -9,45 +9,69 @@ const { markdown } = Astro.props
 const journey = parseJourneyMarkdown(markdown)
 const sources = [...markdown.matchAll(/<!--\s*@source:\s*(.+?)\s*-->/g)].map((match) => match[1])
 
-const fieldNames = ["WHAT GOES IN", "WHAT HAPPENS", "WHAT COMES OUT", "INVARIANT"]
+// The keys as the journey files spell them, and the labels a reader sees.
+const lead = "IN SHORT"
+const labels: [string, string][] = [
+  ["WHAT GOES IN", "Goes in"],
+  ["WHAT HAPPENS", "What happens"],
+  ["WHAT COMES OUT", "Comes out"],
+  ["INVARIANT", "Always true"],
+]
+const keys = [lead, ...labels.map(([key]) => key)]
+
+const escape = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+// `code` and "(since 0.1.2)" are the only marks a field may carry.
+const inline = (text: string) => escape(text)
+  .replace(/`([^`]+)`/g, "<code>$1</code>")
+  .replace(/\(since (\d+\.\d+\.\d+)\)/g, '<span class="since">since $1</span>')
+const plain = (text: string) => text.replace(/`/g, "")
+
 const slides = journey.slides.map((slide) => {
   const fields = Object.fromEntries((slide.caption ?? "").split("\n").map((line) => {
     const at = line.indexOf(":")
     return at < 0 ? ["", ""] : [line.slice(0, at).trim(), line.slice(at + 1).trim()]
-  }).filter(([key]) => fieldNames.includes(key)))
+  }).filter(([key]) => keys.includes(key)))
   const model = parseSequenceDiagram(slide.chart)
-  const labels = new Map(model.participants.map((participant) => [participant.id, participant.label]))
+  const names = new Map(model.participants.map((participant) => [participant.id, participant.label]))
   const events = model.events.flatMap((event) => {
-    if (event.kind === "message") return [`${labels.get(event.from) ?? event.from} → ${labels.get(event.to) ?? event.to}: ${event.text}`]
+    if (event.kind === "message") return [`${names.get(event.from) ?? event.from} → ${names.get(event.to) ?? event.to}: ${event.text}`]
     if (event.kind === "note") return [`Note: ${event.text}`]
     return []
   })
   return { ...slide, fields, events }
 })
+// Under a diagram the player shows the one sentence; the four fields are in the list below it.
+const playerSlides = slides.map(({ id, title, chart, messageCaptions, fields }) => ({
+  id, title, chart, ...(messageCaptions ? { messageCaptions } : {}),
+  ...(fields[lead] ? { caption: plain(fields[lead]) } : {}),
+}))
 ---
 
-<section class="journey" aria-label={journey.title ?? "Algorithm journey"}>
+<section class="journey" aria-label={journey.title ?? "The steps"}>
   <div class="interactive-journey">
-    <JourneyPlayer client:visible slides={journey.slides} autoPlay={false} height={460} />
+    <JourneyPlayer client:visible slides={playerSlides} autoPlay={false} height={460} />
   </div>
 
-  <section class="journey-transcript" aria-label="Static journey">
-    <h2>Readable journey</h2>
-    {slides.map((slide, index) => (
-      <article>
-        <span class="eyebrow">Step {index + 1}</span>
+  <section class="journey-transcript" aria-label="The steps in words">
+    <h2>The steps in words</h2>
+    {slides.map((slide) => (
+      <article id={slide.id}>
         <h3>{slide.title}</h3>
+        {slide.fields[lead] && <p class="in-short" set:html={inline(slide.fields[lead])} />}
         <dl>
-          {fieldNames.map((name) => slide.fields[name] ? <><dt>{name.toLowerCase()}</dt><dd>{slide.fields[name]}</dd></> : null)}
+          {labels.map(([key, label]) => slide.fields[key] ? <><dt>{label}</dt><dd set:html={inline(slide.fields[key])} /></> : null)}
         </dl>
-        <ol>{slide.events.map((event) => <li>{event}</li>)}</ol>
+        <details>
+          <summary>The diagram as a list</summary>
+          <ol>{slide.events.map((event) => <li>{event}</li>)}</ol>
+        </details>
       </article>
     ))}
   </section>
 
   {sources.length > 0 && (
     <footer class="journey-sources">
-      <strong>Source</strong>
+      <strong>In the source</strong>
       {sources.map((source) => <a href={sourceUrl(source)}>{source}</a>)}
     </footer>
   )}
@@ -55,15 +79,20 @@ const slides = journey.slides.map((slide) => {
 
 <style>
   .journey { max-width: 48rem; margin-top: 2rem; }
-  .interactive-journey { border-top: 1px solid var(--border); padding-top: 1.25rem; }
+  .interactive-journey { border-top: 1px solid var(--border); padding-top: 1.25rem; font-family: var(--font-mono); }
   .journey-transcript { margin-top: 3rem; }
   .journey-transcript > h2 { font-size: 1rem; }
-  .journey-transcript article { border-top: 1px solid var(--border); padding: 1.2rem 0; }
-  .journey-transcript h3 { margin: 0.2rem 0 0.8rem; }
-  .journey-transcript dl { display: grid; grid-template-columns: 8rem 1fr; gap: 0.35rem 1rem; margin: 0; }
-  .journey-transcript dt { color: var(--muted-foreground); font-size: 0.7rem; text-transform: uppercase; }
+  .journey-transcript article { border-top: 1px solid var(--border); padding: 1.2rem 0; scroll-margin-top: 1rem; }
+  .journey-transcript h3 { margin: 0.2rem 0 0.6rem; }
+  .journey-transcript .in-short { margin: 0 0 1rem; font-size: 1.02rem; }
+  .journey-transcript dl { display: grid; grid-template-columns: 7.5rem 1fr; gap: 0.5rem 1rem; margin: 0; font-size: 0.93rem; }
+  .journey-transcript dt { color: var(--muted-foreground); font: 0.74rem/1.9 var(--font-mono); }
   .journey-transcript dd { margin: 0; }
-  .journey-transcript ol { margin: 1rem 0 0; padding-left: 1.3rem; }
-  .journey-sources { display: grid; gap: 0.3rem; border-top: 1px solid var(--border); padding-top: 1rem; font-size: 0.75rem; }
-  @media (max-width: 560px) { .journey-transcript dl { grid-template-columns: 1fr; } }
+  .journey-transcript details { margin-top: 0.9rem; color: var(--muted-foreground); font-size: 0.86rem; }
+  .journey-transcript summary { cursor: pointer; font: 0.74rem/1.9 var(--font-mono); }
+  .journey-transcript ol { margin: 0.4rem 0 0; padding-left: 1.3rem; }
+  .journey-transcript :global(.since) { border: 1px solid var(--border); border-radius: 3px; padding: 0 0.3rem; color: var(--muted-foreground); font: 0.7rem/1.4 var(--font-mono); white-space: nowrap; }
+  .journey-sources { display: grid; gap: 0.3rem; border-top: 1px solid var(--border); padding-top: 1rem; font: 0.75rem/1.6 var(--font-mono); }
+  @media (max-width: 560px) { .journey-transcript dl { grid-template-columns: 1fr; gap: 0.1rem; } .journey-transcript dd { margin-bottom: 0.5rem; } }
+  @media print { .journey-transcript details > ol { display: block; } }
 </style>

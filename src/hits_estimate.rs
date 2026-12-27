@@ -579,7 +579,7 @@ mod tests {
     /// `hspZ run --time --gpus 1`). Needs the input files;
     /// the GPU re-derivation itself is manual.
     #[test]
-    #[ignore]
+    #[ignore = "needs HSPZ_FIXTURE_CHR20"]
     fn chr20_single_unit_matches_seed_hits() {
         let Some(dir) = fixture_dir("HSPZ_FIXTURE_CHR20") else {
             eprintln!("skipped: set HSPZ_FIXTURE_CHR20 to a directory holding ref.fa and qry.fa");
@@ -596,7 +596,7 @@ mod tests {
     /// same `-I`/`-C` must reproduce exactly. The shared endpoints are seeded
     /// once because 1,000,000 is a multiple of the default chunk 250,000.
     #[test]
-    #[ignore]
+    #[ignore = "needs HSPZ_FIXTURE_CHR20"]
     fn chr20_interval_1000000_matches_seed_hits() {
         let Some(dir) = fixture_dir("HSPZ_FIXTURE_CHR20") else {
             eprintln!("skipped: set HSPZ_FIXTURE_CHR20 to a directory holding ref.fa and qry.fa");
@@ -615,7 +615,7 @@ mod tests {
     /// default chunk, so both seeders double-seed every shared endpoint and
     /// `#seed hits` = 192,900,034 (report2.md). The estimator must agree.
     #[test]
-    #[ignore]
+    #[ignore = "needs HSPZ_FIXTURE_CHR20"]
     fn chr20_interval_300000_matches_seed_hits() {
         let Some(dir) = fixture_dir("HSPZ_FIXTURE_CHR20") else {
             eprintln!("skipped: set HSPZ_FIXTURE_CHR20 to a directory holding ref.fa and qry.fa");
@@ -635,7 +635,7 @@ mod tests {
     /// `hspZ run --time --gpus 2 --max-hits 300000` on ZLUDA). Row-major
     /// `r*3+q`.
     #[test]
-    #[ignore]
+    #[ignore = "needs HSPZ_FIXTURE_R90"]
     fn synthetic_5x3_plan_matches_ledger_hits() {
         let Some(dir) = fixture_dir("HSPZ_FIXTURE_R90") else {
             eprintln!("skipped: set HSPZ_FIXTURE_R90 to a directory holding ref5.fa and qry3.fa");
@@ -675,7 +675,7 @@ mod tests {
     /// results, with wall times for the strategy comparison (run with
     /// `-- --nocapture`).
     #[test]
-    #[ignore]
+    #[ignore = "needs HSPZ_FIXTURE_CHR20"]
     fn chr20_private_vs_sharded_strategy() {
         let shape = Shape::parse("12of19").unwrap();
         let Some(dir) = fixture_dir("HSPZ_FIXTURE_CHR20") else {

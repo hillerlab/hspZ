@@ -1,6 +1,7 @@
 export const BASE = "/hspZ/"
-export const DOC_VERSION = process.env.HSPZ_DOC_VERSION || "v0.1.3"
-export const SOURCE_COMMIT = "f4dd8d56e732c10cd3e1c6cc7810b42e87a75150"
+export const DOC_VERSION = process.env.HSPZ_DOC_VERSION || "v0.2.0"
+// The release commit of v0.2.0, which these pages describe.
+export const SOURCE_COMMIT = "d0a5ce5780b7250bccd1f2700a3b33897132ad83"
 
 export function withBase(path = "") {
   return `${BASE}${path.replace(/^\/+/, "")}`

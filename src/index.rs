@@ -2131,7 +2131,7 @@ mod tests {
     /// index holds must equal a fresh `build_ref_bin`. Needs the fixture;
     /// run explicitly in the round gate.
     #[test]
-    #[ignore]
+    #[ignore = "needs HSPZ_FIXTURE_CHR20"]
     fn chr20_index_arrays_match_fresh_build() {
         let base = scratch();
         let Some(dir) = fixture_dir("HSPZ_FIXTURE_CHR20") else {
@@ -2168,7 +2168,7 @@ mod tests {
 
     /// Fixture array identity over the 5-bin reference at `-B 10000000`.
     #[test]
-    #[ignore]
+    #[ignore = "needs HSPZ_FIXTURE_R90"]
     fn ref5_index_arrays_match_fresh_build() {
         let base = scratch();
         let Some(dir) = fixture_dir("HSPZ_FIXTURE_R90") else {

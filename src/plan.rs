@@ -111,6 +111,50 @@ pub struct Visit {
     pub queries: std::ops::Range<usize>,
 }
 
+/// The ranges of consecutive visits whose reference blocks one join takes
+/// together. The visits of a group have the same queries, and the lengths of their blocks,
+/// as `packed_len` gives them for a bin, add up to `limit` at most, and to less than 2^32
+/// in any case. There are as few groups as that allows, and then as even ones as the same
+/// walk finds: those of the smallest limit that needs no more groups. A block that is
+/// longer than the limit is a group of its own.
+pub(crate) fn merge_visits(
+    visits: &[Visit],
+    packed_len: impl Fn(usize) -> u64,
+    limit: u64,
+) -> Vec<std::ops::Range<usize>> {
+    let lens: Vec<u64> = visits.iter().map(|v| packed_len(v.bin)).collect();
+    let greedy = |cap: u64| -> Vec<std::ops::Range<usize>> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < visits.len() {
+            let mut j = i + 1;
+            let mut sum = lens[i];
+            while j < visits.len()
+                && visits[j].queries == visits[i].queries
+                && sum.checked_add(lens[j]).is_some_and(|s| s <= cap)
+            {
+                sum += lens[j];
+                j += 1;
+            }
+            out.push(i..j);
+            i = j;
+        }
+        out
+    };
+    let cap = limit.min(u64::from(u32::MAX) - 1);
+    let fewest = greedy(cap).len();
+    let (mut lo, mut hi) = (0u64, cap);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if greedy(mid).len() <= fewest {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    greedy(lo)
+}
+
 /// Static unit-level partition of a frozen plan over `workers` workers.
 ///
 /// Pure and deterministic. With `N = R*Q` units, quotas are `N div W` and one
@@ -2327,6 +2371,73 @@ impl PackedBin {
             enc_rc,
         }
     }
+
+    /// [`build`](Self::build) without a reverse complement, on `threads` threads: for the
+    /// blocks of a whole genome at once.
+    #[cfg(any(
+        test,
+        all(
+            feature = "find-hits-groups",
+            feature = "ref-loc-buckets",
+            feature = "gate-sieve"
+        )
+    ))]
+    pub fn build_reference(records: &[(&str, &[u8])], prefix: &str, threads: usize) -> Self {
+        const PIECE: usize = 16 << 20;
+        /// Gives every item to one of `threads` threads.
+        fn spread<T: Send>(items: Vec<T>, threads: usize, each: impl Fn(T) + Sync) {
+            let items = std::sync::Mutex::new(items.into_iter());
+            std::thread::scope(|scope| {
+                for _ in 0..threads.max(1) {
+                    scope.spawn(|| {
+                        loop {
+                            let item = items.lock().expect("a packing thread panicked").next();
+                            match item {
+                                Some(item) => each(item),
+                                None => break,
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        let mut chrs = Vec::with_capacity(records.len());
+        let mut len = 0usize;
+        for (name, seq) in records {
+            chrs.push(crate::sequence::Chr {
+                name: format!("{prefix}{name}"),
+                start: len,
+                len: seq.len() as u32,
+            });
+            len += seq.len() + 1;
+        }
+        let block_len = len.saturating_sub(1);
+        let mut buf = vec![0u8; len];
+        let mut pieces = Vec::new();
+        let mut rest = buf.as_mut_slice();
+        for (_, seq) in records {
+            let (bases, tail) = rest.split_at_mut(seq.len());
+            pieces.extend(bases.chunks_mut(PIECE).zip(seq.chunks(PIECE)));
+            let (separator, tail) = tail.split_at_mut(1);
+            separator[0] = crate::sequence::SEP;
+            rest = tail;
+        }
+        spread(pieces, threads, |(to, from)| to.copy_from_slice(from));
+        let mut enc = vec![0u8; block_len];
+        let pieces = enc.chunks_mut(PIECE).zip(buf.chunks(PIECE)).collect();
+        spread(pieces, threads, |(to, from): (&mut [u8], &[u8])| {
+            to.copy_from_slice(&crate::sequence::encode(&from[..to.len()]))
+        });
+        PackedBin {
+            buf,
+            chrs,
+            block_len,
+            rc: Vec::new(),
+            rc_chrs: Vec::new(),
+            enc,
+            enc_rc: Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2356,6 +2467,94 @@ mod tests {
             err.contains("reference bin 3") && err.contains("does not fit u32"),
             "{err}"
         );
+    }
+
+    /// Greedy groups at the limit, then the smallest limit needing
+    /// no more of them (so [2,2,2,2] at limit 6 groups 2+2 at limit 4, and
+    /// [5,1,1,1,5] at limit 8 groups 3+2 at limit 7 rather than 4+1). A
+    /// change of query range always breaks a group, an over-long visit is a
+    /// group of one, and the cap never exceeds u32::MAX - 1.
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn merge_visits_groups_evens_and_breaks_on_queries() {
+        use super::{Visit, merge_visits};
+        let visit = |bin: usize, queries: std::ops::Range<usize>| Visit { bin, queries };
+        let visits = |bins: &[usize], queries: &[(usize, usize)]| -> Vec<Visit> {
+            bins.iter()
+                .zip(queries)
+                .map(|(&b, &(a, z))| visit(b, a..z))
+                .collect()
+        };
+        let by_bin = |lens: &'static [u64]| move |bin: usize| lens[bin];
+
+        assert_eq!(merge_visits(&[], by_bin(&[]), 10), Vec::new());
+        let v = visits(&[0, 1, 2, 3], &[(0, 1); 4]);
+        assert_eq!(merge_visits(&v, by_bin(&[2, 2, 2, 2]), 6), [0..2, 2..4]);
+        let v = visits(&[0, 1, 2, 3, 4], &[(0, 1); 5]);
+        assert_eq!(merge_visits(&v, by_bin(&[5, 1, 1, 1, 5]), 8), [0..3, 3..5]);
+        assert_eq!(
+            merge_visits(&v, by_bin(&[6, 4, 6, 4, 6]), 10),
+            [0..2, 2..4, 4..5]
+        );
+        // A query-range change breaks the group whatever fits.
+        let v = visits(&[0, 1, 2], &[(0, 2), (0, 2), (2, 4)]);
+        assert_eq!(merge_visits(&v, by_bin(&[1, 1, 1]), 100), [0..2, 2..3]);
+        // Too long alone: a group of one, neighbours grouped around it.
+        let v = visits(&[0, 1, 2], &[(0, 1); 3]);
+        assert_eq!(merge_visits(&v, by_bin(&[100, 1, 1]), 10), [0..1, 1..3]);
+        assert_eq!(
+            merge_visits(&v, by_bin(&[1, 100, 1]), 10),
+            [0..1, 1..2, 2..3]
+        );
+        // The cap is at most u32::MAX - 1 however large the limit is.
+        let big = u64::from(u32::MAX) - 1;
+        let v = visits(&[0, 1], &[(0, 1); 2]);
+        assert_eq!(
+            merge_visits(&v, |bin| [big, 1][bin], u64::MAX),
+            [0..1, 1..2]
+        );
+        assert_eq!(merge_visits(&v, |bin| [big, 0][bin], u64::MAX), [0..2]);
+        // Zero lengths group at limit 0; a zero limit still isolates the rest.
+        let v = visits(&[0, 1, 2], &[(0, 1); 3]);
+        assert_eq!(merge_visits(&v, by_bin(&[0, 0, 5]), 0), [0..2, 2..3]);
+        // packed_len is asked by bin, not by visit position.
+        let v = vec![
+            visit(10, 0..1),
+            visit(20, 0..1),
+            visit(10, 0..1),
+            visit(20, 0..1),
+        ];
+        let got = merge_visits(&v, |bin| if bin == 10 { 3 } else { 7 }, 10);
+        assert_eq!(got, [0..2, 2..4]);
+    }
+
+    /// The same block, whatever the number of threads.
+    #[test]
+    fn merge_packs_a_reference_as_build_does() {
+        use super::PackedBin;
+        let long: Vec<u8> = (0..(16usize << 20) + 4321)
+            .map(|i| b"ACGTNacgtn"[(i * i / 7 + i / 3) % 10])
+            .collect();
+        let sets: [&[(&str, &[u8])]; 4] = [
+            &[],
+            &[("a", b"")],
+            &[("a", b"ACGTN"), ("b", b""), ("c", b"acgtRy")],
+            &[("a", b"AC"), ("long", &long), ("z", b"T")],
+        ];
+        for records in sets {
+            let want = PackedBin::build(records.iter().copied(), "p.", false);
+            for threads in [1, 2, 7] {
+                let got = PackedBin::build_reference(records, "p.", threads);
+                assert!(got.buf == want.buf && got.enc == want.enc);
+                assert_eq!(got.block_len, want.block_len);
+                assert!(got.rc.is_empty() && got.enc_rc.is_empty() && got.rc_chrs.is_empty());
+                let places = |p: &PackedBin| -> Vec<(String, usize, u32)> {
+                    let chr = |c: &crate::sequence::Chr| (c.name.clone(), c.start, c.len);
+                    p.chrs.iter().map(chr).collect()
+                };
+                assert_eq!(places(&got), places(&want));
+            }
+        }
     }
 
     #[test]
@@ -2851,6 +3050,94 @@ mod tests {
         assert_eq!(bin_records_n(&r, 1).len(), 1);
         assert_eq!(bin_records_n(&r, 6).len(), 6);
         assert_eq!(layout_n_bins(450, 150, 6), 3);
+    }
+
+    /// The planner itself, at the hg38 lengths and at the small case's
+    /// extreme targets: every record in exactly one bin, and the count
+    /// `layout_n_bins` names; for hg38, 7, 4, 3, 2 and 1 bins at the five
+    /// named targets.
+    #[test]
+    fn bin_records_cover_every_record_once_at_each_target() {
+        // hg38's 24 nuclear chromosomes and chrM, in file order.
+        let hg38: [u64; 25] = [
+            248_956_422,
+            242_193_529,
+            198_295_559,
+            190_214_555,
+            181_538_259,
+            170_805_979,
+            159_345_973,
+            145_138_636,
+            138_394_717,
+            133_797_422,
+            135_086_622,
+            133_275_309,
+            114_364_328,
+            107_043_718,
+            101_991_189,
+            90_338_345,
+            83_257_441,
+            80_373_285,
+            58_617_616,
+            64_444_167,
+            46_709_983,
+            50_818_468,
+            156_040_895,
+            57_227_415,
+            16_569,
+        ];
+        let small: [u64; 5] = [700, 300, 500, 500, 1];
+        for (lens, targets) in [
+            (
+                &hg38[..],
+                &[
+                    500_000_000u64,
+                    800_000_000,
+                    1_100_000_000,
+                    1_600_000_000,
+                    3_200_000_000,
+                    1,
+                ][..],
+            ),
+            (&small[..], &[1u64, 400, 700, 1000, 2001, u64::MAX][..]),
+        ] {
+            let records = recs(lens);
+            for &target in targets {
+                let bins = bin_records(&records, target);
+                let mut seen = vec![false; lens.len()];
+                for bin in &bins {
+                    for &r in &bin.record_ids {
+                        assert!(!seen[r as usize], "record {r} planned twice");
+                        seen[r as usize] = true;
+                    }
+                }
+                assert!(
+                    seen.iter().all(|&x| x),
+                    "target {target}: a record has no block"
+                );
+                let total: u64 = lens.iter().sum();
+                assert_eq!(
+                    bins.len(),
+                    layout_n_bins(total, target, lens.len()),
+                    "target {target}"
+                );
+            }
+        }
+        // Layouts checked here: 7, 4, 3, 2 and 1 bins for hg38.
+        let records = recs(&hg38);
+        let count = |target: u64| bin_records(&records, target).len();
+        assert_eq!(
+            [
+                500_000_000u64,
+                800_000_000,
+                1_100_000_000,
+                1_600_000_000,
+                3_200_000_000
+            ]
+            .map(count),
+            [7, 4, 3, 2, 1]
+        );
+        assert!(bin_records(&[], 500_000_000).is_empty());
     }
 
     fn auto_test_ctx() -> AutoCtx {
